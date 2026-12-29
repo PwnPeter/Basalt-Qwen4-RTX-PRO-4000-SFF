@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <code>SM 12.0a</code>-optimized C++/CUDA fork of <strong>Basalt</strong> for <strong>Qwen4 35B A3B</strong> on <strong>NVIDIA RTX PRO 4000 Blackwell SFF</strong> (24 GiB GDDR7 ECC, 432 GB/s) — combining <strong>NVFP4 <code>dmtp</code> / MTP / DFlash-2</strong> (<strong>292.9 tok/s</strong> code, <strong>304.7 tok/s</strong> composite, <strong>6,551 tok/s</strong> prompt) with <strong>8-bit MXFP8 RAM &amp; direct NVMe SSD offload</strong> (+96.2% cold 25K prompt at 0.5 GiB pinned weight RAM), active vision (<strong>0.33 s</strong>), <strong>4/4 EXACT_512</strong> parity, and verified <strong>dual-GPU AMD + RTX coexistence</strong>.
+  SM 12.0a-optimized C++/CUDA fork of <strong>Basalt</strong> for <strong>Qwen4 35B A3B</strong> on <strong>NVIDIA RTX PRO 4000 Blackwell SFF</strong> (24 GiB GDDR7 ECC, 432 GB/s) — combining <strong>NVFP4 <code>dmtp</code> / MTP / DFlash-2</strong> (<strong>292.9 tok/s</strong> code, <strong>304.7 tok/s</strong> composite, <strong>6,551 tok/s</strong> prompt) with <strong>8-bit MXFP8 RAM &amp; direct NVMe SSD offload</strong> (+96.2% cold 25K prompt at 0.5 GiB pinned weight RAM), active vision (<strong>0.33 s</strong>), <strong>4/4 EXACT_512</strong> parity, and verified <strong>dual-GPU AMD + RTX coexistence</strong>.
 </p>
 
 <p align="center">
@@ -62,26 +62,26 @@
 
 ### Simultaneous Dual-GPU Coexistence (AMD Strix Halo iGPU + RTX PRO 4000 SFF 60W)
 
-| RTX Profile | RTX Memory | AMD iGPU Impact | Simultaneous Live Output |
+| Profile | RTX Memory (GiB) | AMD iGPU Impact | Combined Output |
 | :--- | :--- | :--- | :--- |
-| **NVFP4 (default)** | 19.1 GiB VRAM · 11.1 GiB RAM | PP +1.1% · Decode +11.3% | **8,107 PP · 337.3 Decode tok/s** |
-| MXFP8 RAM | 19.5 GiB VRAM · 6.8 GiB RAM | Decode -65.1% (DMA bus) | Shared LPDDR5X bus |
-| MXFP8 SSD | 19.6 GiB VRAM · 0.5 GiB RAM | Decode -62.9% (0 evictions) | AMD model stays resident |
+| **NVFP4** | 19.1 VRAM · 11.1 RAM | +1.1% prompt · +11.3% decode | **8,107 PP · 337.3 decode** |
+| MXFP8 RAM | 19.5 VRAM · 6.8 RAM | -65.1% decode (DMA bus) | Shared LPDDR5X bus |
+| MXFP8 SSD | 19.6 VRAM · 0.5 RAM | -62.9% decode (0 evictions) | AMD model stays resident |
 
-<sub>*Measured simultaneously on one 128 GiB LPDDR5X host running a large native model on AMD Strix Halo alongside Qwen4-35B-A3B on RTX PRO 4000 SFF: NVFP4 sustains 2,161 PP / 81.0 Decode on AMD (vs 2,137 / 72.8 solo) + 5,946 PP / 256.3 Decode on RTX (page-cache delta -0.11 GiB).*</sub>
+<sub>*Measured simultaneously on one 128 GiB LPDDR5X host running a large native model on AMD Strix Halo alongside Qwen4-35B-A3B on RTX PRO 4000 SFF: NVFP4 sustains 2,161 prompt / 81.0 decode tok/s on AMD (vs 2,137 / 72.8 solo) + 5,946 prompt / 256.3 decode tok/s on RTX (page-cache delta -0.11 GiB).*</sub>
 
 ### Same-GPU Community Stacks (RTX PRO 4000 Blackwell SFF · 432 GB/s Only)
 
-| Stack | Setup | Format | Decode | Notes |
+| Stack | Card | Format | Decode | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **This Engine (NVFP4)** | 1× SFF (60W cap) | NVFP4 + dmtp / MTP | **292.9 tok/s** | 304.7 composite · 152.0 MTP prose · 6,551 PP |
-| **This Engine (MXFP8)** | 1× SFF (60W cap) | MXFP8 (RAM / SSD) | **47.5 tok/s** | 36.1 SSD (0.5 GiB RAM) · 3,509 100K PP |
-| [Stock Basalt v0.12.0](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1× SFF (60W cap) | NVFP4 + DFlash-2 | 293.5 tok/s | 149.1 prose · 6,494 PP · 1,659 MXFP8 SSD PP |
-| [Basalt v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1× SFF (70W stock) | NVFP4 + DFlash-2 | 310.1 tok/s | 165.1 prose · 8,435 PP (+17% TDP, PCIe 5 ×8) |
-| [Infernix v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1× SFF (60W cap) | NVFP4 + DFlash-2 | 244.9 tok/s | 134.6 prose · 6,158 PP · 5.6 GiB RAM |
-| [llama.cpp](https://llamaperf.com/report/81a540ba-69e7-4d5c-a1b0-e4502ef0cd28) | 1× SFF (70W stock) | Q4_K_M + MTP-1 | 147.0 tok/s | Patched 2K (138.3 base; 114.4 at 1M ctx) |
-| [Strata](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2× SFF (70W stock) | Quantized | 84.0 tok/s | Controlled 2× SFF sweep |
-| [llama.cpp](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2× SFF (70W stock) | GGUF Q4 | 71.0 tok/s | Controlled 2× SFF sweep |
+| **This Engine (NVFP4)** | 1×&nbsp;60W | NVFP4 dmtp | **292.9&nbsp;tok/s** | 304.7 composite · 152.0 MTP · 6,551 PP |
+| **This Engine (MXFP8)** | 1×&nbsp;60W | MXFP8 | **47.5&nbsp;tok/s** | 36.1 SSD (0.5 GiB) · 3,509 100K PP |
+| [Stock Basalt v0.12](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1×&nbsp;60W | NVFP4 DF2 | 293.5&nbsp;tok/s | 149.1 prose · 1,659 MXFP8 SSD PP |
+| [Basalt v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1×&nbsp;70W | NVFP4 DF2 | 310.1&nbsp;tok/s | 165.1 prose · 8,435 PP (PCIe 5 ×8) |
+| [Infernix v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1×&nbsp;60W | NVFP4 DF2 | 244.9&nbsp;tok/s | 134.6 prose · 6,158 PP · 5.6 GiB RAM |
+| [llama.cpp](https://llamaperf.com/report/81a540ba-69e7-4d5c-a1b0-e4502ef0cd28) | 1×&nbsp;70W | Q4_K_M MTP | 147.0&nbsp;tok/s | Patched 2K (114.4 at 1M ctx) |
+| [Strata](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | Quantized | 84.0&nbsp;tok/s | Controlled 2× SFF sweep |
+| [llama.cpp](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | GGUF Q4 | 71.0&nbsp;tok/s | Controlled 2× SFF sweep |
 
 <sub>*Strictly limited to verified **NVIDIA RTX PRO 4000 Blackwell SFF** (432 GB/s, 70 W stock) cards — Full-Height 672 GB/s / 145 W cards and RTX 5090 are excluded. No verified public SFF Qwen4-35B-A3B benchmarks exist for vLLM, SGLang, TensorRT-LLM, or Seppia as of 2026-12-29.*</sub>
 

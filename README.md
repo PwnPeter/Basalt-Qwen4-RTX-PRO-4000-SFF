@@ -74,14 +74,14 @@
 
 | Stack | Card | Format | Decode | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **This Engine (NVFP4)** | 1×&nbsp;60W | NVFP4 dmtp | **292.9&nbsp;tok/s** | 304.7 composite · 152.0 MTP · 6,551 PP |
-| **This Engine (MXFP8)** | 1×&nbsp;60W | MXFP8 | **47.5&nbsp;tok/s** | 36.1 SSD (0.5 GiB) · 3,509 100K PP |
-| [Stock Basalt v0.12](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1×&nbsp;60W | NVFP4 DF2 | 293.5&nbsp;tok/s | 149.1 prose · 1,659 MXFP8 SSD PP |
-| [Basalt v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1×&nbsp;70W | NVFP4 DF2 | 310.1&nbsp;tok/s | 165.1 prose · 8,435 PP (PCIe 5 ×8) |
-| [Infernix v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1×&nbsp;60W | NVFP4 DF2 | 244.9&nbsp;tok/s | 134.6 prose · 6,158 PP · 5.6 GiB RAM |
-| [llama.cpp](https://llamaperf.com/report/81a540ba-69e7-4d5c-a1b0-e4502ef0cd28) | 1×&nbsp;70W | Q4_K_M MTP | 147.0&nbsp;tok/s | Patched 2K (114.4 at 1M ctx) |
+| **This&nbsp;Engine&nbsp;(NVFP4)** | 1×&nbsp;60W | NVFP4&nbsp;dmtp | **292.9&nbsp;tok/s** | 304.7 comp · 152.0 MTP · 6,551 PP |
+| **This&nbsp;Engine&nbsp;(MXFP8)** | 1×&nbsp;60W | MXFP8 | **47.5&nbsp;tok/s** | 36.1 SSD (0.5 GiB) · 3,509 100K PP |
+| [Stock Basalt v0.12](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1×&nbsp;60W | NVFP4&nbsp;DF2 | 293.5&nbsp;tok/s | 149.1 prose · 1,659 MXFP8 SSD PP |
+| [Basalt v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1×&nbsp;70W | NVFP4&nbsp;DF2 | 310.1&nbsp;tok/s | 165.1 prose · 8,435 PP (PCIe 5 ×8) |
+| [Infernix v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1×&nbsp;60W | NVFP4&nbsp;DF2 | 244.9&nbsp;tok/s | 134.6 prose · 6,158 PP · 5.6 GiB |
+| [llama.cpp](https://llamaperf.com/report/81a540ba-69e7-4d5c-a1b0-e4502ef0cd28) | 1×&nbsp;70W | Q4_K_M | 147.0&nbsp;tok/s | Patched 2K + MTP-1 (114.4 at 1M) |
 | [Strata](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | Quantized | 84.0&nbsp;tok/s | Controlled 2× SFF sweep |
-| [llama.cpp](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | GGUF Q4 | 71.0&nbsp;tok/s | Controlled 2× SFF sweep |
+| [llama.cpp](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | GGUF&nbsp;Q4 | 71.0&nbsp;tok/s | Controlled 2× SFF sweep |
 
 <sub>*Strictly limited to verified **NVIDIA RTX PRO 4000 Blackwell SFF** (432 GB/s, 70 W stock) cards — Full-Height 672 GB/s / 145 W cards and RTX 5090 are excluded. No verified public SFF Qwen4-35B-A3B benchmarks exist for vLLM, SGLang, TensorRT-LLM, or Seppia as of 2026-12-29.*</sub>
 
@@ -107,11 +107,11 @@ cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
 cmake --build --preset release
 ./bin/basalt doctor
 
-# 2. Serve NVFP4 (default dmtp; add --drafter mtp for prose/100K or --drafter dflash2 for 2x75K)
+# 2. Serve NVFP4 (default dmtp; --drafter mtp for prose/100K, dflash2 for 2x75K)
 ./bin/basalt serve --model /path/to/Qwen4-35B-A3B-NVFP4.basalt \
   --kv nvfp4 --max-context 163840 --ple-io direct --vision 0 --port 8080
 
-# 3. Serve 8-bit MXFP8 with direct NVMe SSD offload (0.5 GiB pinned weight RAM for dual-GPU hosts)
+# 3. Serve MXFP8 with direct SSD offload (0.5 GiB weight RAM for dual-GPU hosts)
 ./bin/basalt serve --model /path/to/Qwen4-35B-A3B-MXFP8.basalt \
   --kv int8 --max-context 163840 --ple-io direct --ram-reserve-mib 87040 --vision 0 --port 8080
 ```

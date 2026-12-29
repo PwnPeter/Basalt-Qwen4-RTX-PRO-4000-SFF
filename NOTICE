@@ -1,0 +1,30 @@
+Basalt · Qwen4 35B A3B on NVIDIA RTX PRO 4000 Blackwell SFF (SM 12.0a)
+Copyright (c) 2026 PwnPeter
+Copyright (c) 2026 Jesús Gulfo / Basalt Contributors
+
+All custom SM 12.0a CUDA kernel and runtime optimizations for Qwen4 35B A3B
+on NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB GDDR7 ECC, 432 GB/s) — including
+NVFP4 dmtp/DFlash-2 and MTP speculative decoding tuning, MXFP8 host RAM and
+direct NVMe/SSD offload optimizations, dual-GPU AMD + NVIDIA coexistence
+configuration, benchmarks, visual assets, and documentation in this
+repository — are Copyright (c) 2026 PwnPeter.
+
+Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
+and this NOTICE file crediting both PwnPeter and upstream Jesús Gulfo /
+Basalt Contributors.
+
+Trademarks: The NVIDIA, RTX PRO, Blackwell, and Qwen names and logos shown in
+assets/ belong to their respective owners. They identify the supported
+hardware and model only and do not imply sponsorship or endorsement.
+
+================================================================================
+Upstream & Third-Party Credits
+================================================================================
+
+- Upstream Engine: jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús
+  Gulfo / Basalt Contributors — https://github.com/jesdga95/basalt).
+- Model Weights & Packs (not included): Qwen/Qwen4-35B-A3B official weights
+  (https://huggingface.co/Qwen/Qwen4-35B-A3B) and pre-converted .basalt packs
+  including NVFP4, MXFP8, and RadixArk's DFlash-2 drafter
+  (https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) are distributed
+  separately under their respective licenses.

@@ -32,13 +32,19 @@ bool Verifier::WindowRecorder::head() {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        // W8A8 reads the float mix directly. Its xq pointer is just a scratch key.
+        const bool i8 = v_.head_ != nullptr && v_.head_->i8p() != nullptr;
+        const bool tp_i8 = i8 && v_.tp_sync_ != nullptr && v_.tp_rank_ == 0;
+        const bool direct_i8 = i8 && !v_.hs_two_ && v_.hs_rows_ <= 0;
+        const bool need_q8 = !tp_i8 && !direct_i8;
         bool head_q8 = false;
         // the block drafter's tap of the last layer: the mix entering the final norm (the head's read, which writes it itself
         // from FP8 matrices)
         int tap = -1;
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) tap = (int) k;
-        const bool tap_read = tap >= 0 && fuse_head_gr && dec_hc && N == 2048 && hc_fp8_mix_has(hd->data);
+        const bool fp8_mix = (tap >= 0 || !need_q8) && fuse_head_gr && dec_hc && N == 2048 && hc_fp8_mix_has(hd->data);
+        const bool tap_read = tap >= 0 && fp8_mix;
         if (fuse_head_gr) {
             std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
@@ -61,7 +67,8 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                if (v_.head_ != nullptr && v_.head_->loaded() && hc_fused_q8_rows_ok()) {
+                // Only the FP8 mix can drop its Q8 store without changing the up-slice layout.
+                if (v_.head_ != nullptr && v_.head_->loaded() && (need_q8 || !fp8_mix) && hc_fused_q8_rows_ok()) {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
@@ -119,7 +126,7 @@ bool Verifier::WindowRecorder::head() {
         const bool all_rows = touched_place(models::qwen4exp::head_place(g));
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (need_q8 && !head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;
@@ -132,7 +139,7 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 0 && v_.head_->i8p() != nullptr) {
+                if (tp_i8) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                     if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr &&
                         T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
@@ -149,7 +156,7 @@ bool Verifier::WindowRecorder::head() {
                     } else {
                         tp_wait_logits(*v_.tp_sync_, cs, v_.tp_r1_rows_, v_.head_logits_, T, v_.tp_r0_, v_.tp_r1_);
                     }
-                } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                } else if (direct_i8) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request

@@ -17,7 +17,9 @@ namespace basalt::kernels {
 /// once a feature: a window this narrow leaves its combine to the next read.
 inline constexpr int kHcFp8StreamColumns = 1;
 /// The widest window whose routed-expert combine is folded into combine_stream_encode (at most kHcFp8CombineColumns).
-inline constexpr int kHcFp8CombineColumns = 4;
+/// Raised from 4 to 8 so DFlash-2 verify windows (T=5..8) fold MoE combine directly into combine_stream_encode
+/// (0-ULP bit-identical FP32 FMA order, eliminating 39 standalone native_moe_combine_multi launches per window).
+inline constexpr int kHcFp8CombineColumns = 8;
 /// The E4M3 copy of the BF16 matrix `w` (codes [rows][cols], BF16 row scales [rows]), on the current device.
 /// Allocates the device's reads scratch on first registration; returns false without registering `w` if the current
 /// device has no VRAM for it (clearing the CUDA error state).

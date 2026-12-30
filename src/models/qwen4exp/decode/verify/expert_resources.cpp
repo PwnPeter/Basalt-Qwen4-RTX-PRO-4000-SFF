@@ -289,6 +289,7 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
+        w->ssd_stager = warm_ssd_stager_;
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
@@ -308,6 +309,14 @@ bool Verifier::dm_init(std::string& err) {
     return true;
 }
 
+void Verifier::stop_cpu_warm() {
+    if (warm_pool_ != nullptr) warm_pool_->idle_stop();
+    if (warm_ssd_stager_ != nullptr) {
+        warm_ssd_stager_->disarm_next_layer();
+        warm_ssd_stager_->cancel_prefetch();
+    }
+}
+
 void Verifier::dm_free() {
     DecMoe* d = dm_;
     if (d == nullptr) return;
@@ -315,6 +324,10 @@ void Verifier::dm_free() {
     gs_free();
     if (d->warm != nullptr) {
         warm_pool_->idle_stop();
+        if (warm_ssd_stager_ != nullptr) {
+            warm_ssd_stager_->disarm_next_layer();
+            warm_ssd_stager_->cancel_prefetch();
+        }
         delete d->warm;
     }
     if (d->pdev >= 0) {

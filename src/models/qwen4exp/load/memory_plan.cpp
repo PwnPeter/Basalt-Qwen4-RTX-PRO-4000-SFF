@@ -734,9 +734,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
     // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
-    const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
-    const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&
-                         (o.drafter == "dmtp" || ((o.drafter.empty() || o.drafter == "auto") && whole_stack));
+    const bool dmtp_on = !k.srcs.dmtp.empty() && select_dmtp(o, !k.srcs.dflash2.empty());
     la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows, mtp_on && !dmtp_on && !dflash2, o.vision, spec);
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;

@@ -91,6 +91,83 @@ inline IoBudgetConfig resolve_io_budget(uint64_t ram_reserve_bytes, bool any_fil
     return cfg;
 }
 
+/// Decode-path O_DIRECT I/O defaults: unlike prefill (which streams whole layers + PCIe H2D DMA on every expert),
+/// decode reads only CPU-missed experts directly into aligned CPU slabs via O_DIRECT (bypassing the OS page cache
+/// to eliminate page-reclaim storms on shared-memory hosts). At 4800 MB/s (< 1.9% of Strix Halo's 256 GB/s LPDDR5X),
+/// 4 parallel O_DIRECT threads sustain ~1,500 MXFP8 experts/s while preserving +0.5% dual-GPU coexistence headroom.
+inline constexpr uint64_t kDecodeDualGpuSsdMbps = 4800;
+inline constexpr uint64_t kDecodeDualGpuBurstMiB = 16;
+inline constexpr int kDecodeDualGpuIoThreads = 4;
+inline constexpr int kDecodeDualGpuMaxPrefetch = 4;
+
+inline constexpr uint64_t kDecodeModerateSsdMbps = 6400;
+inline constexpr uint64_t kDecodeModerateBurstMiB = 24;
+inline constexpr int kDecodeModerateIoThreads = 6;
+inline constexpr int kDecodeModerateMaxPrefetch = 4;
+
+inline constexpr int kDecodeUncappedIoThreads = 8;
+inline constexpr int kDecodeUncappedMaxPrefetch = 6;
+
+struct DecodeIoBudgetConfig {
+    uint64_t rate_bytes_per_sec = 0;   ///< 0 = unthrottled
+    uint64_t burst_bytes = 0;          ///< token-bucket capacity (bytes)
+    int max_io_threads = kDecodeUncappedIoThreads;
+    int max_prefetch = kDecodeUncappedMaxPrefetch;
+
+    bool active() const { return rate_bytes_per_sec > 0; }
+    IoBudgetConfig to_io_budget() const {
+        IoBudgetConfig c;
+        c.rate_bytes_per_sec = rate_bytes_per_sec;
+        c.burst_bytes = burst_bytes;
+        c.max_io_threads = max_io_threads;
+        return c;
+    }
+};
+
+/// Resolves the decode-path O_DIRECT I/O budget from `ram_reserve_bytes`, `any_file`, and optional `--exp` tuning
+/// overrides (`decode_ssd_io_mbps`, `decode_ssd_io_burst_mib`, `decode_ssd_io_threads`, `decode_ssd_prefetch`).
+/// When `any_file == false` (NVFP4 100% RAM/VRAM), ALWAYS returns an unthrottled no-op config.
+inline DecodeIoBudgetConfig resolve_decode_io_budget(uint64_t ram_reserve_bytes, bool any_file,
+                                                     double flag_mbps = -1.0, double flag_burst_mib = -1.0,
+                                                     int flag_threads = -1, int flag_prefetch = -1) {
+    DecodeIoBudgetConfig cfg;
+    if (!any_file) return cfg;
+
+    constexpr uint64_t kMB = 1000000ull;
+    constexpr uint64_t kMiB = 1ull << 20;
+
+    if (ram_reserve_bytes > kDualGpuRamReserveThreshold) {
+        cfg.rate_bytes_per_sec = kDecodeDualGpuSsdMbps * kMB;
+        cfg.burst_bytes = kDecodeDualGpuBurstMiB * kMiB;
+        cfg.max_io_threads = kDecodeDualGpuIoThreads;
+        cfg.max_prefetch = kDecodeDualGpuMaxPrefetch;
+    } else if (ram_reserve_bytes > 0) {
+        cfg.rate_bytes_per_sec = kDecodeModerateSsdMbps * kMB;
+        cfg.burst_bytes = kDecodeModerateBurstMiB * kMiB;
+        cfg.max_io_threads = kDecodeModerateIoThreads;
+        cfg.max_prefetch = kDecodeModerateMaxPrefetch;
+    }
+
+    if (flag_mbps == 0.0) {
+        cfg.rate_bytes_per_sec = 0;
+        cfg.burst_bytes = 0;
+    } else if (flag_mbps > 0.0) {
+        cfg.rate_bytes_per_sec = (uint64_t) (flag_mbps * (double) kMB);
+        if (cfg.burst_bytes == 0) cfg.burst_bytes = kDecodeDualGpuBurstMiB * kMiB;
+    }
+    if (flag_burst_mib > 0.0) {
+        const uint64_t b = (uint64_t) (flag_burst_mib * (double) kMiB);
+        cfg.burst_bytes = std::max<uint64_t>(b, 2ull * kMiB);
+    }
+    if (flag_threads > 0) {
+        cfg.max_io_threads = std::clamp(flag_threads, 1, kDecodeUncappedIoThreads);
+    }
+    if (flag_prefetch >= 0) {
+        cfg.max_prefetch = std::clamp(flag_prefetch, 0, kDecodeUncappedMaxPrefetch);
+    }
+    return cfg;
+}
+
 /// Thread-safe token-bucket I/O burst pacer with zero-overhead fast bypass when disabled and deterministic time
 /// injection (`reserve_delay_ns`) for host CPU unit testing.
 class IoBudgetPacer {
@@ -103,7 +180,7 @@ public:
         enabled_.store(cfg.active(), std::memory_order_release);
         if (changed) {
             tokens_ = (double) std::max<uint64_t>(cfg.burst_bytes, 1ull << 20);
-            last_ns_ = 0;
+            started_ = false;
         }
     }
 
@@ -117,7 +194,9 @@ public:
         if (!cfg_.active()) return 0;
         const double rate = (double) cfg_.rate_bytes_per_sec;
         const double burst = (double) std::max<uint64_t>(cfg_.burst_bytes, bytes);
-        if (last_ns_ == 0 || now_ns < last_ns_) {
+        // Readers sample the clock before taking the mutex. A late arrival cannot refund the burst.
+        if (!started_) {
+            started_ = true;
             last_ns_ = now_ns;
             tokens_ = burst;
         } else if (now_ns > last_ns_) {
@@ -163,6 +242,7 @@ private:
     std::atomic<bool> enabled_{false};
     double tokens_ = 0.0;
     uint64_t last_ns_ = 0;
+    bool started_ = false;
     std::atomic<uint64_t> paced_bytes_{0};
     std::atomic<uint64_t> paced_ops_{0};
     std::atomic<uint64_t> paced_wait_ns_{0};

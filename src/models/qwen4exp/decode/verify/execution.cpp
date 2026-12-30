@@ -478,6 +478,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
                     fl_.taps_hook = nullptr;
+                    stop_cpu_warm();
                     const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -487,6 +488,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 fl_.taps_hook = nullptr;
+                stop_cpu_warm();
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
                 const cudaError_t release_status = release_gpu_waits(5000);
@@ -503,6 +505,22 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot();
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
+        const bool can_warm_next = tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_;
+        if (can_warm_next && warm_ssd_stager_ != nullptr) {
+            NextLayerPredict pred;
+            pred.layer = (int) (l + 1);
+            pred.n_tok = std::min(n, (int) kVerifyDmMaxRows);
+            pred.n_expert = (int) g.n_expert;
+            pred.k = (int) ss.k;
+            pred.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+            pred.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+            pred.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            pred.score_slice = &warm_score_slice;
+            pred.score_ctx = dm_->warm;
+            pred.resolve_extent = &warm_resolve_ssd_extent;
+            pred.resolve_ctx = dm_->warm;
+            warm_ssd_stager_->arm_next_layer(pred);
+        }
         if (tail_on() && T <= dm_rows_) {   // the ring's own rows and tiers: the pool computes the CPU's entries only, for windows the tail holds
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
@@ -512,6 +530,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         } else if (pool != nullptr)
             pool(user, h_x_, h_ids_, n, ss.k,
                  h_ymiss_, l);
+        if (warm_ssd_stager_ != nullptr) warm_ssd_stager_->disarm_next_layer();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
@@ -533,6 +552,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
                 fl_.taps_hook = nullptr;
+                stop_cpu_warm();
                 release_gpu_waits(5000);
                 (void) peer_released();
                 return -1;
@@ -546,11 +566,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             auto f = std::exchange(fl_.taps_hook, nullptr);
             f();
         }
-        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
+        if (can_warm_next && (warm_ssd_stager_ == nullptr || !warm_ssd_stager_->is_prefetching_layer((int) (l + 1)))) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);
-            w.n_tok = std::min(n, (int) kVerifyMaxT);
+            w.n_tok = std::min(n, (int) kVerifyDmMaxRows);
             w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
             w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
             w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
@@ -567,7 +587,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         auto f = std::exchange(fl_.taps_hook, nullptr);
         f();
     }
-    if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
+    if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) stop_cpu_warm();
     return 1;
 }
 

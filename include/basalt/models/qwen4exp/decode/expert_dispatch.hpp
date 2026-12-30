@@ -5,6 +5,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include <memory>
 
 namespace basalt::adapter {
 class Bank;
@@ -13,6 +14,7 @@ class Bank;
 namespace basalt::core {
 
 class PeerExperts;
+class DecodeSsdStager;
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing.
 struct ExpertDispatch {
@@ -131,6 +133,8 @@ struct ExpertDispatch {
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
+    /// File-backed SSD decode stager (lazy-allocated only on actual SSD misses; 0 bytes on NVFP4 / RAM tiers).
+    std::shared_ptr<DecodeSsdStager> ssd_stager;
     /// The adapters, and the one of each row of the window being dispatched (-1: the base model); null: a window of the base model's, or
     /// no adapter has factors for routed experts.
     const adapter::Bank* adapters = nullptr;

@@ -315,9 +315,11 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             ? std::chrono::duration<double, std::milli>(now - rt.batch_round_t0_).count()
             : 0.0;
     rt.batch_round_t0_ = now;
+    const int running = std::max(n, rt.slots_running_);
     int batch_total_kept = 0;
     bool uniform_mode = true, have_mode = false;
     DrafterKind batch_mode = DrafterKind::Block;
+    const bool batch_skip_timing = rt.auto_drafter ? std::exchange(rt.batch_skip_timing_, false) : false;
     for (int i = 0; i < n; ++i) {
         Session& s = *static_cast<Session*>(sessions[i]);
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
@@ -328,10 +330,13 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             else s.cum_.observe(s.dp_, Tw - 1, a);
         }
         if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        const bool priced = s.own_ || (Tw == 1 && s.n_dr_ > 0);
+        if (s.reading_win_ || !priced) uniform_mode = false;
         if (rt.auto_drafter && !s.reading_win_) {
             SlotArbiter& arb = rt.slot_arbiter(s.b_);
             arb.observe_tokens(ch.out + s.r0_, s.kept_);
-            arb.observe_round(s.last_drafter_, s.kept_, s.own_ ? (Tw - 1) : 0, batch_round_ms, rt.o.reproducible, Tw);
+            arb.observe_round(s.last_drafter_, s.kept_, s.own_ ? (Tw - 1) : 0, batch_round_ms, rt.o.reproducible, Tw,
+                              batch_skip_timing, running >= 2);
             batch_total_kept += s.kept_;
             const DrafterKind norm_m = is_block_drafter(s.last_drafter_) ? DrafterKind::Block : DrafterKind::Mtp;
             if (!have_mode) { batch_mode = norm_m; have_mode = true; }
@@ -359,12 +364,12 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             if (!s.reading_win_) min_acc = std::min(min_acc, arb.current_acc());
         }
         if (n >= 2 && n <= 3 && have_mode && uniform_mode && batch_total_kept > 0)
-            rt.conc_arbiter_.observe(n, batch_mode, batch_total_kept, batch_round_ms, rt.o.reproducible, max_ctx_pos);
-        const int conc_n = std::max(n, rt.slots_running_);
+            rt.conc_arbiter_.observe(n, batch_mode, batch_total_kept, batch_round_ms, rt.o.reproducible, max_ctx_pos,
+                                     batch_skip_timing);
         for (int i = 0; i < n; ++i) {
             Session& s = *static_cast<Session*>(sessions[i]);
             s.next_drafter_ =
-                rt.slot_arbiter(s.b_).choose(conc_n, rt.o.reproducible, &rt.conc_arbiter_, max_ctx_pos, any_think, min_acc);
+                rt.slot_arbiter(s.b_).choose(running, rt.o.reproducible, &rt.conc_arbiter_, max_ctx_pos, any_think, min_acc);
         }
     }
     std::string err;
@@ -710,6 +715,7 @@ int Session::own_window(const float* chance, int n) const {
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
     const float threshold = (is_dmtp ? 0.65f : 1.0f) * (is_block ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
+    if (solo_now() && is_block && e_.price_file_block()) return file_block_rows(e_.solo_rule_, chance, T);
     return T;
 }
 

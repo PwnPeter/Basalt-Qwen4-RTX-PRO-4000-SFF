@@ -10,6 +10,7 @@
 //   6. Zero-tax 256-row `DeferredTapRingMeta` circular ring sync (wrap, overflow gap tracking, rewind reset)
 //   7. Full end-to-end multi-regime conversation lifecycle
 #include "models/qwen4exp/serve/drafter_arbiter.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@ using basalt::core::DeferredTapRingMeta;
 using basalt::models::qwen4exp::serve::ConcurrencyArbiter;
 using basalt::models::qwen4exp::serve::DrafterCaps;
 using basalt::models::qwen4exp::serve::DrafterKind;
+using basalt::models::qwen4exp::serve::file_block_rows;
 using basalt::models::qwen4exp::serve::is_block_drafter;
 using basalt::models::qwen4exp::serve::parse_think_tags_from_vocab_json;
 using basalt::models::qwen4exp::serve::SlotArbiter;
@@ -492,6 +494,262 @@ void test_wave3_3way_long_ctx_and_fast_repro() {
     }
 }
 
+void test_wave4_arbiter_v4() {
+    // 1. DFlash-2 6/7 = 85.71% sustained code engages struct_locked at round 6 (BEFORE kMinDwell=8) with 0 MTP probes!
+    {
+        SlotArbiter arb;
+        arb.configure_caps(DrafterCaps{/*has_dflash2=*/true, /*has_dmtp=*/false, /*has_mtp=*/true});
+        for (int r = 0; r < SlotArbiter::kStructLockDwell; ++r) {
+            check(arb.choose(1, false, 1.0) == DrafterKind::Block, "Wave 4 Arbiter v4: holds Block on 6/7 code");
+            arb.observe_round(DrafterKind::Block, 7, 7, 20.0, false, 8);   // 6/7 = 0.8571 >= kStructLockAcc (0.85)
+        }
+        check(arb.struct_locked && arb.probes == 0,
+              "Wave 4 Arbiter v4: DFlash-2 6/7 (85.7%) engages struct_locked at round 6 with 0 MTP probes");
+        for (int r = 0; r < 50; ++r) {
+            check(arb.choose(1, false, 1.0) == DrafterKind::Block && !arb.probing,
+                  "Wave 4 Arbiter v4: 6/7 code stays locked with 0 periodic probes");
+            arb.observe_round(DrafterKind::Block, 7, 7, 20.0, false, 8);
+        }
+        check(arb.probes == 0 && arb.switches == 0,
+              "Wave 4 Arbiter v4: 56 rounds of 6/7 DFlash-2 code incur exactly 0 MTP probes");
+    }
+
+    // 2. Plain DFlash-2 medium-high acceptance code (5/7..6/7, below struct_lock) skips MTP probes cleanly!
+    {
+        SlotArbiter arb;
+        arb.configure_caps(DrafterCaps{/*has_dflash2=*/true, /*has_dmtp=*/false, /*has_mtp=*/true});
+        for (int r = 0; r < 20; ++r) {
+            check(arb.choose(1, false, 1.0) == DrafterKind::Block && !arb.probing,
+                  "Wave 4 Arbiter v4: plain DFlash-2 code (acc~0.75) skips eager round-8 MTP probe");
+            const int kept = (r & 1) ? 7 : 6;
+            arb.observe_round(DrafterKind::Block, kept, 7, 22.0, false, 8);
+        }
+        check(arb.probes == 0 && arb.switches == 0,
+              "Wave 4 Arbiter v4: 20 rounds of plain DFlash-2 code incur 0 MTP probes");
+    }
+
+    // 3. Exponential probe backoff (32 -> 64 -> 128 -> 256) on >= +12% clear winner + immediate reset on acc shift >= 0.15!
+    // Exercised on DMTP+MTP pack (where productive plain-DFlash-2 skip does not short-circuit periodic probes).
+    {
+        SlotArbiter arb;
+        arb.configure_caps(DrafterCaps{/*has_dflash2=*/false, /*has_dmtp=*/true, /*has_mtp=*/true});
+        check(arb.probe_interval == SlotArbiter::kProbeEvery, "Wave 4 backoff: starts at kProbeEvery=32");
+        for (int r = 0; r < 32; ++r)
+            arb.observe_round(DrafterKind::Block, (r & 1) ? 6 : 5, 7, ((r & 1) ? 6.0 : 5.0) / 0.30, false, 8);
+        check(arb.choose(1, false, 1.0) == DrafterKind::Mtp && arb.probing,
+              "Wave 4 backoff: 1st periodic probe fires at round 32");
+        for (int r = 0; r < SlotArbiter::kProbeLen; ++r)
+            arb.observe_round(DrafterKind::Mtp, 4, 5, 4.0 / 0.20, false, 6);
+        check(!arb.probing && arb.active == DrafterKind::Block && arb.probe_interval == 64 && arb.rollbacks == 1,
+              "Wave 4 backoff: dominant Block (+50%) backs off probe_interval 32 -> 64");
+
+        // Next 63 rounds MUST NOT probe; 64th triggers 2nd probe -> backs off to 128!
+        bool premature = false;
+        for (int r = 0; r < 63; ++r) {
+            if (arb.choose(1, false, 1.0) != DrafterKind::Block || arb.probing) premature = true;
+            arb.observe_round(DrafterKind::Block, (r & 1) ? 6 : 5, 7, ((r & 1) ? 6.0 : 5.0) / 0.30, false, 8);
+        }
+        check(!premature, "Wave 4 backoff: holds Block with 0 probes across 63 rounds");
+        arb.observe_round(DrafterKind::Block, 5, 7, 5.0 / 0.30, false, 8);
+        check(arb.choose(1, false, 1.0) == DrafterKind::Mtp && arb.probing,
+              "Wave 4 backoff: 2nd periodic probe fires at interval 64");
+        for (int r = 0; r < SlotArbiter::kProbeLen; ++r)
+            arb.observe_round(DrafterKind::Mtp, 4, 5, 4.0 / 0.20, false, 6);
+        check(arb.probe_interval == 128, "Wave 4 backoff: backs off 64 -> 128 on repeated dominant rollback");
+
+        // Sudden acceptance drop (>= 0.15 into prose) immediately resets probe_interval to 32 and triggers probe!
+        bool prose_shifted = false;
+        for (int r = 0; r < 12; ++r) {
+            arb.observe_round(DrafterKind::Block, 2, 7, 15.0, false, 8);
+            if (arb.choose(1, false, 1.0) == DrafterKind::Mtp && arb.probing) {
+                prose_shifted = true;
+                break;
+            }
+        }
+        check(prose_shifted && arb.probe_interval == SlotArbiter::kProbeEvery,
+              "Wave 4 backoff: regime shift (>=0.15 acc drop) resets probe_interval to 32 and probes promptly");
+    }
+
+    // 4. ConcurrencyArbiter exponential backoff (64 -> 128 -> 256), skip_timing immunity, and repeated-loss backoff!
+    {
+        ConcurrencyArbiter conc;
+        conc.configure(DrafterCaps{/*has_dflash2=*/true, /*has_dmtp=*/false, /*has_mtp=*/true});
+        // Non-productive C2 (3 kept/slot = 6 total < 4/slot) runs ProbeMtp and backs off 64 -> 128 on +43% win!
+        for (int r = 0; r < ConcurrencyArbiter::kProbeLen; ++r)
+            conc.observe(2, DrafterKind::Block, 6, 20.0, false, 2048);   // 0.30 tok/ms
+        for (int r = 0; r < ConcurrencyArbiter::kProbeLen; ++r)
+            conc.observe(2, DrafterKind::Mtp, 4, 20.0, false, 2048);     // 0.20 tok/ms (+50% Block win)
+        check(conc.choose(2, false, 2048) == DrafterKind::Block && conc.buckets[0].probe_interval == 128,
+              "Wave 4 C2 backoff: dominant DFlash-2 (+50%) immediately starts probe_interval at 128");
+
+        const double before_b = conc.buckets[0].block_tok_ms;
+        conc.observe(2, DrafterKind::Block, 2, 500.0, false, 2048, /*skip_timing=*/true);
+        check(conc.buckets[0].block_tok_ms == before_b,
+              "Wave 4 C2 skip_timing: switch/flush round leaves block_tok_ms EWMA uncontaminated");
+
+        // Progressive backoff on repeated lost probes (Opus steady-state invariant): 64, 64, 128, 256!
+        ConcurrencyArbiter steady;
+        std::vector<int> gaps;
+        for (int since = 0, r = 0; r < 1200; ++r) {
+            const DrafterKind d = steady.choose(2, false, 2048);
+            if (d == DrafterKind::Mtp) {
+                if (since > 0) gaps.push_back(since);
+                since = 0;
+            } else {
+                ++since;
+            }
+            steady.observe(2, d, d == DrafterKind::Mtp ? 7 : 8, 20.0, false, 2048);   // 0.40 vs 0.35 (+14% < 25%)
+        }
+        check(gaps.size() >= 5 && gaps[1] == 64 && gaps[2] == 64 && gaps[3] == 128 && gaps[4] == 256,
+              "Wave 4 C2 steady-state: repeated lost periodic probes back off 64 -> 64 -> 128 -> 256");
+    }
+
+    // 5. SlotArbiter skip_timing=true & suffix-copied windows preserve rates; 2x75K text_acc resists brief hard passages!
+    {
+        SlotArbiter arb;
+        arb.observe_round(DrafterKind::Block, 6, 7, 100.0, false, 8);   // warmup round 0 skipped
+        arb.observe_round(DrafterKind::Block, 6, 7, 20.0, false, 8);    // warm round 1 -> 0.30 tok/ms
+        const double rate0 = arb.block_tok_ms;
+        const int dwell0 = arb.dwell;
+        check(rate0 > 0.29 && rate0 < 0.31, "Wave 4 SlotArbiter: warm round establishes exact rate");
+        arb.observe_round(DrafterKind::Block, 6, 7, 450.0, false, 8, /*skip_timing=*/true);
+        check(arb.block_tok_ms == rate0 && arb.dwell == dwell0 + 1,
+              "Wave 4 SlotArbiter skip_timing: updates dwell/acceptance while ignoring 450 ms flush spike");
+        arb.observe_round(DrafterKind::Block, 8, 0, 10.0, false, 8);    // suffix-copied rows (offered==0, rows==8)
+        check(arb.block_tok_ms == rate0,
+              "Wave 4 SlotArbiter copied: suffix-copied window leaves drafter tok/ms untouched");
+
+        // 2x75K multi-round text_acc resilience + recovery after 32 rounds on MTP (Opus fix)
+        ConcurrencyArbiter conc;
+        conc.configure(DrafterCaps{/*has_dflash2=*/true, /*has_dmtp=*/false, /*has_mtp=*/true});
+        SlotArbiter slot;
+        slot.configure_caps(conc.caps());
+        for (int r = 0; r < 40; ++r) slot.observe_round(DrafterKind::Dflash2, 5, 6, 40.0, false, 8, false, true);
+        for (int r = 0; r < 5; ++r) slot.observe_round(DrafterKind::Dflash2, 1, 6, 40.0, false, 8, false, true);
+        check(slot.choose(2, false, &conc, 75000, false, 0.70) == DrafterKind::Dflash2,
+              "Wave 4 2x75K text_acc: brief 5-round hard passage keeps Dflash2");
+        for (int r = 0; r < 40; ++r) slot.observe_round(DrafterKind::Dflash2, 2, 6, 40.0, false, 8, false, true);
+        check(slot.choose(2, false, &conc, 75000, false, 0.70) == DrafterKind::Mtp,
+              "Wave 4 2x75K text_acc: lasting high entropy moves to Mtp");
+        for (int r = 0; r < SlotArbiter::kProbeEvery; ++r)
+            slot.observe_round(DrafterKind::Mtp, 3, 5, 40.0, false, 6, false, true);
+        check(slot.choose(2, false, &conc, 75000, false, 0.70) == DrafterKind::Dflash2,
+              "Wave 4 2x75K text_acc: recovers to Dflash2 after kProbeEvery rounds on Mtp instead of trapping forever");
+    }
+}
+
+void test_file_block_rows() {
+    basalt::core::DraftRuleAdapt history;
+    const float mixed[] = {0.96f, 0.90f, 0.60f, 0.55f, 0.50f};
+    const float code[] = {0.999f, 0.999f, 0.999f, 0.999f, 0.999f};
+    for (int i = 0; i < 6; ++i) history.observe_ms(2, 40.0);
+    history.observe_ms(6, 800.0);
+    history.observe_ms(6, 700.0);
+    check(file_block_rows(history, mixed, 6) == 6, "graph capture and a single warm size do not set the price");
+    for (int i = 0; i < 6; ++i) history.observe_ms(6, 100.0);
+    const int priced = file_block_rows(history, mixed, 6);
+    check(priced >= 2 && priced < 6, "expensive SSD rows trim low-confidence tails");
+    check(file_block_rows(history, code, 6) == 6 && file_block_rows(history, code, 4) == 4,
+          "confident blocks keep the full allowed width");
+    check(file_block_rows(history, nullptr, 1) == 1 && file_block_rows(history, nullptr, 24) == 24,
+          "the anchor and wide series bypass file pricing");
+    basalt::core::DraftRuleAdapt flat;
+    for (int i = 0; i < 8; ++i) {
+        flat.observe_ms(2, 40.0);
+        flat.observe_ms(6, 41.0);
+    }
+    check(file_block_rows(flat, mixed, 6) == 6, "cheap extra rows leave the same proposals intact");
+}
+
+void test_block_selection() {
+    using basalt::program::GpuMode;
+    basalt::models::qwen4exp::Options o;
+    o.serve = true;
+    o.gpus.mode = GpuMode::One;
+    check(!select_dmtp(o, true) && select_dmtp(o, false), "implicit auto chooses a plain block when present");
+    o.drafter = "auto";
+    check(!select_dmtp(o, true) && select_dmtp(o, false), "explicit auto keeps the same block preference");
+    o.drafter = "dmtp";
+    check(select_dmtp(o, true), "explicit DMTP overrides the block preference");
+    o.drafter = "mtp";
+    check(!select_dmtp(o, true), "explicit MTP stays independent");
+    o.drafter = "dflash2";
+    check(!select_dmtp(o, true), "explicit DFlash-2 stays independent");
+    o.drafter.clear();
+    o.serve = false;
+    check(select_dmtp(o, true), "standalone generation retains its DMTP preference");
+    o.serve = true;
+    o.gpus.mode = GpuMode::Peer;
+    check(select_dmtp(o, true), "peers retain their DMTP preference");
+    o.gpus.mode = GpuMode::Split;
+    check(!select_dmtp(o, false), "layer splits exclude DMTP");
+    o.gpus.mode = GpuMode::Tensor;
+    check(!select_dmtp(o, false), "tensor splits exclude DMTP");
+}
+
+void test_dflash2_regimes() {
+    const DrafterCaps caps{true, false, true};
+    SlotArbiter a;
+    a.configure_caps(caps);
+    for (int r = 0; r < 2 * SlotArbiter::kProbeEvery; ++r) {
+        const auto mode = a.choose(1, false, 1.0);
+        a.observe_round(mode, 6 + r % 2, 7, 24.0, false, 8);
+    }
+    check(!a.struct_locked && a.probes == 0, "productive mixed DFlash-2 blocks avoid MTP probes");
+    for (int r = 0; r < 8 && !a.probing; ++r) {
+        a.observe_round(DrafterKind::Block, 2, 7, 20.0, false, 8);
+        a.choose(1, false, 1.0);
+    }
+    check(a.probing, "a drop in yield reopens prose probing");
+    const auto long_ctx = ConcurrencyArbiter::kLongCtxConcurrent;
+    check(a.choose(1, false, 1.0, long_ctx) == DrafterKind::Dflash2 && !a.probing,
+          "crossing the context threshold cancels a pending MTP probe");
+    ThinkTagConfig tags;
+    tags.open_id = 100;
+    tags.close_id = 101;
+    a.configure_think(tags);
+    a.observe_tokens(&tags.open_id, 1);
+    check(a.choose(1, false, nullptr, long_ctx) == DrafterKind::Mtp, "thinking takes precedence at long context");
+    a.observe_tokens(&tags.close_id, 1);
+    check(a.choose(1, true, nullptr, long_ctx) == DrafterKind::Dflash2, "long-context reproducible resumes DFlash-2");
+    a.reset();
+    a.observe_round(DrafterKind::Block, 1, 0, 900.0, false, 1);
+    check(a.dwell == 0 && a.block_tok_ms == 0.0, "anchor-only windows carry no drafter timing");
+    a.observe_round(DrafterKind::Mtp, 5, 6, 10.0, false, 7, false, true);
+    check(a.dwell == 0 && a.mtp_tok_ms == 0 && a.mtp_acc > 0.60, "batch updates acceptance without pricing solo");
+    for (int i = 0; i < SlotArbiter::kFastProseDwell; ++i)
+        a.observe_round(DrafterKind::Block, 3, 7, i ? 20.0 : 100.0, false);
+    check(a.block_tok_ms == 0.15, "solo pricing excludes initial graph warmup");
+    for (int i = 0; i < SlotArbiter::kProbeLen; ++i)
+        a.observe_round(a.choose(1, false, 1.0), 3, 5, i ? 17.0 : 90.0, false);
+    check(a.active == DrafterKind::Mtp, "one catch-up round does not hide a steady MTP prose win");
+    a.reset();
+    for (int i = 0; i < SlotArbiter::kFastProseDwell; ++i)
+        a.observe_round(DrafterKind::Block, 3, 7, 20.0, false);
+    for (int i = 0; i < SlotArbiter::kProbeLen; ++i)
+        a.observe_round(a.choose(1, false, 1.0), 1, 0, 15.0, false, 1);
+    check(!a.probing && a.rollbacks == 1 && a.active == DrafterKind::Block && a.mtp_acc == 0.60,
+          "an MTP probe with no usable drafts ends without fabricating acceptance");
+
+    ConcurrencyArbiter c;
+    c.configure(caps);
+    for (int i = 0; i < c.kProbeLen; ++i)
+        c.observe(2, DrafterKind::Block, 10, i ? 30.0 : 300.0, false);
+    check(c.choose(2, false) == DrafterKind::Block, "productive C2 DFlash-2 avoids the initial MTP excursion");
+    for (int i = 0; i < c.kProbeEvery; ++i) c.observe(2, DrafterKind::Block, 10, 30.0, false);
+    check(c.choose(2, false) == DrafterKind::Block, "productive C2 stays on DFlash-2 across periodic probes");
+    for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Block, 4, 30.0, false);
+    check(c.choose(2, false) == DrafterKind::Mtp, "a sustained yield drop admits the deferred C2 probe");
+    c.reset();
+    for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Block, 6, i ? 30.0 : 300.0, false);
+    for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Mtp, 6, 29.5, false);
+    check(c.choose(2, false) == DrafterKind::Block, "a small C2 lead inside the margin leaves Block selected");
+    c.reset();
+    for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Block, 6, 30.0, false);
+    for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Mtp, 6, i ? 24.0 : 300.0, false);
+    check(c.choose(2, false) == DrafterKind::Mtp, "low-yield C2 still finds MTP despite a cold transition");
+}
+
 }  // namespace
 
 int main() {
@@ -504,6 +762,10 @@ int main() {
     test_end_to_end_regime_lifecycle();
     test_wave3_struct_series_lock();
     test_wave3_3way_long_ctx_and_fast_repro();
+    test_wave4_arbiter_v4();
+    test_file_block_rows();
+    test_block_selection();
+    test_dflash2_regimes();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

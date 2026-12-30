@@ -42,6 +42,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -55,6 +56,7 @@ class LoadPlan;
 class NativeHead;
 class Dflash2Drafter;
 class PeerExperts;
+class DecodeSsdStager;
 struct DecMoe;
 
 class Verifier {
@@ -79,10 +81,16 @@ public:
     /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
     /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
-    /// the current FFN input to predict which experts the next layer will need.
-    void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
+    /// the current FFN input to predict which experts the next layer will need (L3 warming for RAM tiers, coalesced
+    /// O_DIRECT NVMe prefetch via `ssd_stager` for file-backed SSD tiers).
+    void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src,
+                      std::shared_ptr<DecodeSsdStager> ssd_stager = nullptr) {
+        warm_pool_ = pool;
+        warm_src_ = src;
+        warm_ssd_stager_ = std::move(ssd_stager);
+    }
     /// Stops the warm-up batch if one is live.
-    void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
+    void stop_cpu_warm();
     /// Opt-in routing changes, each of which changes the output; before init, and only with the device-planned MoE
     /// tail (otherwise init switches them off).  Route tail skip: see `kernels::route_tail_skip` (0 = off).
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
@@ -395,6 +403,7 @@ private:
     std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
+    std::shared_ptr<DecodeSsdStager> warm_ssd_stager_;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
     int dm_rows_ = 0;        // the rows of a window it holds
     /// The rows a window holds when `init` is asked for `max_t`: at most as many as fit their entries in the device plan.

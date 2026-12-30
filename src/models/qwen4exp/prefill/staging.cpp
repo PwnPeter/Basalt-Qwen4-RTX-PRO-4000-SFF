@@ -196,7 +196,7 @@ void Stager::start(std::vector<Job>&& js) {
         basalt::platform::ram_reserve(), any_file,
         core::exp_flag("ssd_io_mbps", -1.0), core::exp_flag("ssd_io_burst_mib", -1.0),
         (int) core::exp_flag("ssd_io_threads", -1.0), kIoThreads, kFileRing / 2);
-    pacer_.configure(io_cfg);
+    if (any_file) pacer_.configure(io_cfg);
     const size_t want_threads = any_file ? std::min(jobs.size(), (size_t) io_cfg.max_io_threads)
                                          : std::min(jobs.size(), (size_t) init_threads_);
     while (threads.size() < want_threads) threads.emplace_back([this] { work(); });
@@ -243,7 +243,7 @@ void Stager::start_prefetch(std::vector<Job>&& js) {
         basalt::platform::ram_reserve(), any_file,
         core::exp_flag("ssd_io_mbps", -1.0), core::exp_flag("ssd_io_burst_mib", -1.0),
         (int) core::exp_flag("ssd_io_threads", -1.0), kIoThreads, kFileRing / 2);
-    pacer_.configure(io_cfg);
+    if (any_file) pacer_.configure(io_cfg);
     const size_t want_pre = any_file
         ? std::min(pre_jobs.size(), (size_t) std::max(1, std::min(io_cfg.max_io_threads, 2)))
         : std::min(pre_jobs.size(), (size_t) std::max(1, std::min(init_threads_, 2)));

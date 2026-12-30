@@ -80,6 +80,7 @@ bool Engine::round_begin(int running, std::string& e) {
         bt_windows = bt_rows = 0;
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
+    if (running != slots_running_) batch_round_t0_ = {};   // no shared round just before: the first is timed from its window
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag

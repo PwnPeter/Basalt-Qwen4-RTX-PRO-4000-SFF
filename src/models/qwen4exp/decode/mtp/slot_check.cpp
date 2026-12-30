@@ -62,7 +62,7 @@ bool MtpDrafter::slot_check(const SlotDraft* s0, int n, std::string& err, int mo
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
         const int cap = d.cap > 0 ? std::min(max_steps, d.cap) : max_steps;
-        const int64_t ke = kept_end(d.id), c0 = ke >= 0 ? pend_cell0_[(size_t) d.id] : d.p;
+        const int64_t ke = kept_end(d.id), ks = kept_start(d.id), c0 = ks >= 0 ? ks : d.p;
         deferred[(size_t) i] = {d.id, c0, ke >= 0 ? ke : c0};
         if (ke >= 0) spans.push_back({d.id, c0, ke});   // the deferred rows
         spans.push_back({d.id, d.p, d.p + d.T});        // the window

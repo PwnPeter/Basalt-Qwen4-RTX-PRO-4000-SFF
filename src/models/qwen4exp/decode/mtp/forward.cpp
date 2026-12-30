@@ -333,7 +333,7 @@ bool MtpDrafter::record_forward(const float* hidden_rows, int T, int step_row0, 
         }
         if (capture_h_ && draft_h_ != nullptr)   // the draft row's pre-head hidden: the block drafter's T1 conditioner input
             cudaMemcpyAsync(draft_h_, sample_, (size_t) g_->n_embd * 4, cudaMemcpyDeviceToDevice, cs);
-        if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
+        if (!mixer_q8 && head_->i8p() == nullptr) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;

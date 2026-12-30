@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
@@ -209,7 +210,8 @@ int Engine::init_verify() {
     }
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
-    ver.set_cpu_warm(drive.d.pool, drive.d.src);
+    if (!drive.d.ssd_stager) drive.d.ssd_stager = std::make_shared<basalt::core::DecodeSsdStager>();
+    ver.set_cpu_warm(drive.d.pool, drive.d.src, drive.d.ssd_stager);
     // Borrow wider rows for repeating-series verification (multi-slot MTP, or single-card DFlash-2 / DMTP).
     // Ordinary windows and drafter buffers remain at --spec.
     using basalt::program::GpuMode;

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/deferred_mtp_ring.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/model_file.hpp"
@@ -327,15 +328,33 @@ public:
     /// The same, later: the rows are kept and their cells are computed by the next `draft_seq` (or `flush`) of the
     /// sequence, in one pass.  The copy runs on the drafter's stream: `idle` before the rows' buffer is reused.
     bool defer_rows(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
+    /// Standby circular deferral for `--drafter auto`: keeps the latest `kPendRows` rows in `pend_R_[id]` via async
+    /// D2D copies without EVER triggering synchronous `flush()` / `prefill_cur()` stalls while DFlash-2 stays active.
+    bool defer_rows_standby(int id, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     bool flush(int id, std::string& err);
     /// Whether `defer_rows` has its buffers (the drafter keeps K/V stores).
     bool can_defer() const { return !pend_R_.empty(); }
+    /// The first cell of store `id`'s kept rows (-1: none kept).
+    int64_t kept_start(int id) const {
+        if (id < 0) return -1;
+        if ((size_t) id < pend_ring_.size() && !pend_ring_[(size_t) id].empty())
+            return pend_ring_[(size_t) id].oldest_pos();
+        if ((size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty())
+            return pend_cell0_[(size_t) id];
+        return -1;
+    }
     /// The cell after store `id`'s kept rows (-1: none kept); `drop_rows` forgets them.
     int64_t kept_end(int id) const {
-        return id >= 0 && (size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty()
+        if (id < 0) return -1;
+        if ((size_t) id < pend_ring_.size() && !pend_ring_[(size_t) id].empty())
+            return pend_ring_[(size_t) id].next_expected_pos();
+        return (size_t) id < pend_tok_.size() && !pend_tok_[(size_t) id].empty()
                    ? pend_cell0_[(size_t) id] + (int64_t) pend_tok_[(size_t) id].size() : -1;
     }
-    void drop_rows(int id) { if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear(); }
+    void drop_rows(int id) {
+        if (id >= 0 && (size_t) id < pend_tok_.size()) pend_tok_[(size_t) id].clear();
+        if (id >= 0 && (size_t) id < pend_ring_.size()) pend_ring_[(size_t) id].clear();
+    }
     /// Called once by the next draft() right after its graphs are launched (the host's own work in their shadow).
     void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
 
@@ -521,10 +540,11 @@ private:
     static constexpr int kRelayRows = 256;
     bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
                     int* n_drafts);   ///< `draft` with the rows already in the window buffer
-    static constexpr int kPendRows = 64;
+    static constexpr int kPendRows = DeferredMtpRingMeta::kCap;
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell
+    std::vector<DeferredMtpRingMeta> pend_ring_;  ///< standby circular ring metadata reusing pend_R_[id]
     /// Cells [lo, hi) of the current sequence changed in the working state; `wrote` false: they only go back to its
     /// store, nothing new was written there
     void note_cells(int64_t lo, int64_t hi, bool wrote = true);
@@ -634,6 +654,7 @@ private:
         int64_t dirty_lo = 0, dirty_hi = 0, n_xused = 0, rounds = 0;
         std::vector<int64_t> store_hi, store_lo, pend_cell0;
         std::vector<std::vector<int32_t>> pend_tok;
+        std::vector<DeferredMtpRingMeta> pend_ring;
         std::vector<int32_t> xlist, xpend;
         uint64_t view_count[4] = {};
         double ms_draft = 0, ms_prefill = 0;

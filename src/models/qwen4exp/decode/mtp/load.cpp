@@ -396,6 +396,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
+        pend_ring_.assign((size_t) n_stores_ + 1, DeferredMtpRingMeta{});
         for (float*& r : pend_R_) {
             if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
             vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);

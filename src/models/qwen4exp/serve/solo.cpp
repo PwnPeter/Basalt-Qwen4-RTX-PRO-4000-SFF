@@ -47,9 +47,9 @@ bool Engine::solo_enter(int b, int64_t pos) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count(), alike = ver.solo_set_count(view);
-        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // Single-GPU DFlash (including `--drafter auto`) reuses the first slot's graphs. Retarget every width
         // in warm_session so a width change during decode never has to update it.
-        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && alike > 0;
+        const bool reuse = df_on && (!mtp_on || auto_drafter) && !multi_gpu && ver.zero_doorbell() && alike > 0;
         bool fresh = !reuse && alike < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
@@ -77,7 +77,8 @@ bool Engine::solo_enter(int b, int64_t pos) {
     tp_solo_bound_ = tp_view;
     solo_b_ = b;
     solo_round_t0_ = Clock::time_point{};
-    solo_last_drafter_ = solo_next_drafter_ = choose_solo_drafter();
+    solo_skip_timing_ = false;
+    solo_last_drafter_ = solo_next_drafter_ = choose_solo_drafter(pos);
     return true;
 }
 
@@ -143,10 +144,10 @@ void Engine::solo_leave(std::string& e) {
     solo_b_ = -1;
 }
 
-DrafterKind Engine::choose_solo_drafter() {
+DrafterKind Engine::choose_solo_drafter(int64_t pos) {
     if (!auto_drafter) return (df_on || dm_on) ? DrafterKind::Block : DrafterKind::Mtp;
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    return slot_arbiter(sess).choose(1, o.reproducible, &conc_arbiter_, solo_pos_);
+    return slot_arbiter(sess).choose(1, o.reproducible, &conc_arbiter_, pos);
 }
 
 Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
@@ -242,7 +243,7 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     solo_early_err_.clear();
     // A rejected suffix longer than a draft block can wrap the drafter's context ring.
     // In that case wait for acceptance and commit only the kept rows.
-    const DrafterKind mode_hint = choose_solo_drafter();
+    const DrafterKind mode_hint = choose_solo_drafter(r.pos);
     const int tap_sess = solo_b_ >= 0 ? solo_b_ : 0;
     const bool has_deferred =
         (df_on && dflash2.deferred_count(tap_sess) > 0) || (dm_on && dmtp.deferred_count(tap_sess) > 0);
@@ -298,7 +299,14 @@ Result Engine::solo_kept(int keep) {
         else
             solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     }
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    if (price_file_block() && !solo_is_reading_ && is_block_drafter(solo_last_drafter_) &&
+        solo_own_ && solo_T_ > 1 && solo_dpos_ == solo_pos_) {
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - solo_w0_).count();
+        if (ms < 2000.0) solo_rule_.observe_ms(solo_T_, ms);
+        solo_rule_.observe(solo_T_ - 1, keep - 1);
+    } else if (solo_rule_on_) {
+        solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    }
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
@@ -310,11 +318,13 @@ Result Engine::solo_kept(int keep) {
         const double round_ms = ref != Clock::time_point{} ? std::chrono::duration<double, std::milli>(now - ref).count() : 0.0;
         solo_round_t0_ = now;
         SlotArbiter& arb = slot_arbiter(sess);
+        const bool skip_timing = std::exchange(solo_skip_timing_, false);
         if (!solo_is_reading_) {
             arb.observe_tokens(solo_out, keep);
-            arb.observe_round(solo_last_drafter_, keep, solo_own_ ? (solo_T_ - 1) : 0, round_ms, o.reproducible, solo_T_);
+            arb.observe_round(solo_last_drafter_, keep, solo_own_ ? (solo_T_ - 1) : 0, round_ms, o.reproducible,
+                              solo_T_, skip_timing);
         }
-        solo_next_drafter_ = choose_solo_drafter();
+        solo_next_drafter_ = choose_solo_drafter(solo_pos_ + keep);
         const bool defer_block = solo_next_drafter_ == DrafterKind::Mtp && !solo_is_reading_;
         if (df_on && !solo_early_) {
             const uint16_t* taps = multi_gpu ? df_tap_dev[0] : nullptr;
@@ -355,23 +365,28 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0;
         if (solo_kept_ > 0 && anchor != solo_out[solo_kept_ - 1]) {
             slot_arbiter(sess).observe_tokens(&anchor, 1);
-            solo_next_drafter_ = choose_solo_drafter();
+            solo_next_drafter_ = choose_solo_drafter(pos);
         }
         const DrafterKind mode = solo_next_drafter_;
+        const bool switched = is_block_drafter(mode) != is_block_drafter(solo_last_drafter_);
         solo_last_drafter_ = mode;
+        if (switched) solo_skip_timing_ = true;
         if (mode == DrafterKind::Mtp) {
             clear_solo_proposal();
             return solo_draft_mtp(anchor, pos);
         }
         if (mode == DrafterKind::Dflash2 && df_on) {
+            if (dflash2.deferred_count(sess) > 0) solo_skip_timing_ = true;
             if (!dflash2.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
             return solo_draft_block(anchor, pos);
         }
         if (dm_on) {
+            if (dmtp.deferred_count(sess) > 0) solo_skip_timing_ = true;
             if (!dmtp.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
             return solo_draft_dmtp(anchor, pos);
         }
         if (df_on) {
+            if (dflash2.deferred_count(sess) > 0) solo_skip_timing_ = true;
             if (!dflash2.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
             return solo_draft_block(anchor, pos);
         }
@@ -399,7 +414,10 @@ Result Engine::solo_draft_mtp(int32_t anchor, int64_t pos) {
         const int sid = mtp_store_for_slot(sess);
         if (mtp.kept_end(sid) >= 0) {
             if (mtp.kept_end(sid) != solo_pos_) mtp.drop_rows(sid);
-            else if (!mtp.flush(sid, e)) return {Status::Error, e};
+            else {
+                solo_skip_timing_ = true;
+                if (!mtp.flush(sid, e)) return {Status::Error, e};
+            }
         }
         if (batch_spec && !mtp.use_store(sid, e)) return {Status::Error, e};
     }
@@ -441,7 +459,9 @@ Result Engine::solo_draft_mtp(int32_t anchor, int64_t pos) {
         if (hook != nullptr) (*hook)();
         rank_ahead();   // the host waits on the drafts from here
     });
-    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
+    // Only the accepted prefix and its anchor enter the MTP store, just as for wide series.
+    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_kept_, solo_out, solo_pos_, a, solo_draft_, e,
+                                        solo_conf_, &solo_chain_);
     mtp.set_launch_hook(nullptr);
     mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)
     if (!drafted) return {Status::Error, e};
@@ -466,6 +486,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
+    if (price_file_block()) {
+        solo_w0_ = Clock::now();
+        solo_dpos_ = pos;
+    }
     // A sampled solo window verifies against the solo proposal bank, which only draft() writes.
     if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
@@ -481,12 +505,13 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    // Keep MTP's deferred row buffer warm asynchronously on mtp.cs_ while DFlash-2 runs on ver.stream().
+    // Keep MTP's circular standby ring warm asynchronously on mtp.cs_ while DFlash-2 runs on ver.stream(),
+    // with ZERO periodic synchronous MTP prefill flushes and GPU-side event ordering instead of host mtp.idle().
     bool mtp_deferred = false;
     if (auto_drafter && mtp_on && mtp.can_defer() && solo_kept_ > 0) {
         solo_out[solo_kept_ - 1] = anchor;
         const int sid = mtp_store_for_slot(sess);
-        if (!mtp.defer_rows(sid, ver.final_R_all(), solo_out, solo_kept_, solo_pos_, e)) return {Status::Error, e};
+        if (!mtp.defer_rows_standby(sid, ver.final_R_all(), solo_out, solo_kept_, solo_pos_, e)) return {Status::Error, e};
         mtp_deferred = true;
     }
     rank_ahead();   // hide adaptive tier ranking behind the in-flight GPU block drafter
@@ -495,7 +520,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         clear_solo_proposal();
         return {Status::Error, e};
     }
-    if (mtp_deferred && !mtp.idle(e)) return {Status::Error, e};
+    if (mtp_deferred) {
+        if (cudaEvent_t ev = mtp.done_event()) cudaStreamWaitEvent(s, ev, 0);
+        else if (!mtp.idle(e)) return {Status::Error, e};
+    }
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_slot_ = sess;
@@ -519,7 +547,10 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
         const int sid = mtp_store_for_slot(sess);
         if (mtp.kept_end(sid) >= 0) {
             if (mtp.kept_end(sid) != solo_pos_) mtp.drop_rows(sid);
-            else if (!mtp.flush(sid, e)) return {Status::Error, e};
+            else {
+                solo_skip_timing_ = true;
+                if (!mtp.flush(sid, e)) return {Status::Error, e};
+            }
         }
         if (batch_spec && !mtp.use_store(sid, e)) return {Status::Error, e};
     }

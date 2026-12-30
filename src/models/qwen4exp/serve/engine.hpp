@@ -16,6 +16,7 @@
 #include "drafter_arbiter.hpp"
 #include "hot_expert_stickiness.hpp"
 #include "tier_rank.hpp"
+#include "swap_stage.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -39,6 +40,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/core/staged_read.hpp"
+#include "../prefill/io_budget_pacer.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/core/model_file.hpp"
@@ -316,7 +319,12 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap {
+        int32_t layer, in, out, lout, slot;
+        uint64_t off;
+        bool xchg, promo, p2p;
+        SwapStage stage{};
+    };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
@@ -334,6 +342,13 @@ private:
     bool xq_words{};
     uint32_t* xq_pin{};
     cudaEvent_t p2p_ev{};
+    // Lazy-allocated 2-slot pinned O_DIRECT bounce ring for async adaptive SSD->VRAM swaps (0 bytes on NVFP4).
+    static constexpr int kXqSsdSlots = 2;
+    uint8_t* xq_ssd_buf_[kXqSsdSlots]{};
+    cudaEvent_t xq_ssd_ev_[kXqSsdSlots]{};
+    size_t xq_ssd_buf_bytes_{};
+    basalt::core::DirectFdCache xq_ssd_directs_{};
+    basalt::prefill::IoBudgetPacer xq_ssd_pacer_{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
@@ -725,7 +740,7 @@ private:
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
-    DrafterKind choose_solo_drafter();
+    DrafterKind choose_solo_drafter(int64_t pos);
     ThinkTagConfig think_tags_{};
     ConcurrencyArbiter conc_arbiter_{};
     std::vector<SlotArbiter> slot_arbiters_{};
@@ -738,6 +753,8 @@ private:
     DrafterKind solo_last_drafter_ = DrafterKind::Block;
     DrafterKind solo_next_drafter_ = DrafterKind::Block;
     bool solo_is_reading_ = false;
+    bool solo_skip_timing_ = false;
+    bool batch_skip_timing_ = false;
     Clock::time_point solo_win_t0_{};
     Clock::time_point solo_round_t0_{};
     Clock::time_point batch_round_t0_{};
@@ -763,7 +780,10 @@ private:
         solo_drawn_pos_ = -1;
     }
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
-    // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
+    bool price_file_block() const {
+        return df_on && !o.reproducible && !file_tier_flags_.empty() && (solo_sp_.greedy || solo_sp_.temperature <= 0.0f);
+    }
+    // The block and MTP-only paths share the cost model, never their timings.
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)

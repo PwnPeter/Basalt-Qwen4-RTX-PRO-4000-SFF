@@ -210,8 +210,12 @@ bool MtpDrafter::can_copy_store(int from, int64_t cells) const {
     const int64_t pages = (cells + ps - 1) / ps;
     if (pages > store_pages_[f] || store_mapped(from) < std::min(pages, store_ring_[f])) return false;
     int64_t low = store_lo_[f];
-    if (const int64_t end = kept_end(from); end >= 0)
-        low = held_from(low, pend_cell0_[f], std::min(end, st_.max_cells), store_ring_[f], store_pages_[f], ps);
+    if (const int64_t end = kept_end(from); end >= 0) {
+        const int64_t start = kept_start(from);
+        if (f < pend_ring_.size() && pend_ring_[f].overflowed)
+            low = std::max(low, pend_ring_[f].oldest_pos());
+        low = held_from(low, start >= 0 ? start : pend_cell0_[f], std::min(end, st_.max_cells), store_ring_[f], store_pages_[f], ps);
+    }
     return store_span(cells, low, ps, window_, 0).ok;
 }
 
@@ -220,7 +224,7 @@ bool MtpDrafter::copy_store(int from, int to, int64_t cells, std::string& err, b
     if (n_stores_ == 0 || from == to) return true;
     if (from < 0 || from > n_stores_ || to < 0 || to > n_stores_) { err = "mtp: no such K/V store"; return false; }
     if (!flush(from, err)) return false;
-    pend_tok_[(size_t) to].clear();
+    drop_rows(to);
     const OnDevice on_device(device_);
     KvArr lay[4];
     const int na = kv_layout(lay);
@@ -253,7 +257,7 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
     if (n_stores_ == 0) return conversation_kv_save(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;
-    if (!pend_tok_[(size_t) id].empty()) {
+    if (kept_end(id) >= 0) {
         // its deferred rows are computed in the working state; the sequence there comes back whole within its ring
         note_cells(0, store_hi_[(size_t) prev], false);
         if (!flush(id, err)) return false;
@@ -304,7 +308,7 @@ bool MtpDrafter::store_source(int id, int64_t cells, ConversationKvSource& out, 
     if (n_stores_ == 0) return conversation_kv_source(out, st_, *g_, cells, false, err);
     if (id < 0 || id > n_stores_) { err = "mtp: no such K/V store"; return false; }
     const int prev = cur_;
-    if (!pend_tok_[(size_t) id].empty()) {
+    if (kept_end(id) >= 0) {
         // its deferred rows are computed in the working state, which then goes back to the sequence it held
         note_cells(0, store_hi_[(size_t) prev]);
         if (!flush(id, err) || !use_store(prev, err)) return false;

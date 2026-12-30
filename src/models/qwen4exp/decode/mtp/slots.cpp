@@ -92,7 +92,8 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
     if (!layer) { ++pass_count_[2]; return false; }
     for (int i = 0; i < n; ++i) {
         const SlotDraft& d = s[i];
-        const int64_t lo = std::min(kept_end(d.id) >= 0 ? pend_cell0_[(size_t) d.id] : d.p, d.p);
+        const int64_t ks = kept_start(d.id);
+        const int64_t lo = ks >= 0 ? std::min(ks, d.p) : d.p;
         if (d.T < 1 || d.T > std::min(max_t_, basalt::kernels::kVerifySegMaxT) || d.a < 0 || d.a >= d.T ||
             !in_place(d.id) || work_holds(d.id) || !view_ok(d.id, lo, d.p + d.T + max_t_ + 1)) {
             ++pass_count_[3];
@@ -111,6 +112,7 @@ bool MtpDrafter::slots_ok(const SlotDraft* s, int n) {
 void MtpDrafter::round_take(RoundState& r) const {
     r.view = view_; r.cur = cur_; r.dirty_lo = dirty_lo_; r.dirty_hi = dirty_hi_;
     r.store_hi = store_hi_; r.store_lo = store_lo_; r.pend_tok = pend_tok_; r.pend_cell0 = pend_cell0_;
+    r.pend_ring = pend_ring_;
     r.xlist = xlist_; r.xpend = xpend_; r.n_xused = n_xused_; r.tier = tier_; r.tier2_recent = tier2_recent_;
     std::memcpy(r.view_count, view_count_, sizeof view_count_);
     r.rounds = rounds;
@@ -121,6 +123,7 @@ void MtpDrafter::round_take(RoundState& r) const {
 bool MtpDrafter::round_same(const RoundState& a, const RoundState& b) {
     return a.view == b.view && a.cur == b.cur && a.dirty_lo == b.dirty_lo && a.dirty_hi == b.dirty_hi &&
            a.store_hi == b.store_hi && a.store_lo == b.store_lo && a.pend_tok == b.pend_tok && a.pend_cell0 == b.pend_cell0 &&
+           a.pend_ring == b.pend_ring &&
            a.xlist == b.xlist && a.xpend == b.xpend && a.n_xused == b.n_xused && a.tier == b.tier &&
            a.tier2_recent == b.tier2_recent && std::memcmp(a.view_count, b.view_count, sizeof a.view_count) == 0 &&
            a.rounds == b.rounds;
@@ -139,6 +142,7 @@ bool MtpDrafter::round_put(const RoundState& r) {
     ok = ok && cudaStreamSynchronize(cs_) == cudaSuccess;
     view_ = r.view; cur_ = r.cur; dirty_lo_ = r.dirty_lo; dirty_hi_ = r.dirty_hi;
     store_hi_ = r.store_hi; store_lo_ = r.store_lo; pend_tok_ = r.pend_tok; pend_cell0_ = r.pend_cell0;
+    pend_ring_ = r.pend_ring;
     xlist_ = r.xlist; xpend_ = r.xpend; n_xused_ = r.n_xused; tier_ = r.tier; tier2_recent_ = r.tier2_recent;
     std::memcpy(view_count_, r.view_count, sizeof view_count_);
     rounds = r.rounds;

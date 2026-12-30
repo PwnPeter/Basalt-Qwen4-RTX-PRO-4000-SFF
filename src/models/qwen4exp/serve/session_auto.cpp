@@ -121,9 +121,11 @@ Result Session::draft_batch_auto(Session* const* ss, const int* ord, const int32
                     rt.slot_arbiter(s.b_).choose(conc_n, rt.o.reproducible, &rt.conc_arbiter_, max_ctx_pos, any_think, min_acc);
             }
             if (s.next_drafter_ == DrafterKind::Mtp) {
+                if (is_block_drafter(s.last_drafter_)) rt.batch_skip_timing_ = true;
                 s.last_drafter_ = DrafterKind::Mtp;
                 mtp_ord[n_mtp++] = ord[ci];
             } else {
+                if (!is_block_drafter(s.last_drafter_)) rt.batch_skip_timing_ = true;
                 s.last_drafter_ = s.next_drafter_;
                 block_ord[n_blk++] = ord[ci];
             }
@@ -152,6 +154,7 @@ Result Session::draft_batch_auto(Session* const* ss, const int* ord, const int32
             const basalt::core::OnDevice on_df(0);
             for (int bi = 0; bi < n_blk; ++bi) {
                 Session& s = *ss[block_ord[bi]];
+                if (rt.dflash2.deferred_count(s.b_) > 0) rt.batch_skip_timing_ = true;
                 if (!rt.dflash2.flush_deferred(s.b_, st, err)) return {Status::Error, err};
                 sb[bi] = s.b_;
                 an[bi] = anchors != nullptr ? anchors[block_ord[bi]] : ch.out[s.r0_ + s.kept_ - 1];
@@ -177,15 +180,18 @@ Result Session::draft_batch_auto(Session* const* ss, const int* ord, const int32
                 s.drawn_pending_ = dr_cfg[bi].temperature > 0.0f;
             }
         }
-        // 2. Concurrently on mtp.cs_: keep MTP warm for block/overflow slots and draft mtp_ord slots.
-        const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
+        // 2. Concurrently on mtp.cs_: keep MTP's circular standby ring warm for block/overflow slots (zero periodic
+        //    prefill flushes!) and draft mtp_ord slots. When n_mtp == 0, read final_R_all() directly without keep_rows
+        //    and order the next window on `st` via mtp.done_event() instead of host-blocking mtp.idle() — preserving
+        //    pure DFlash-2's full async host/GPU overlap on C2!
+        const float* Rw = n_mtp > 0 ? rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err) : ch.v0->final_R_all();
         if (Rw == nullptr) return {Status::Error, err};
         for (int bi = 0; bi < n_blk; ++bi) {
             Session& s = *ss[block_ord[bi]];
             int32_t picks[MR] = {};
             for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[block_ord[bi]];
-            if (!rt.mtp.defer_rows(s.b_, Rw + (size_t) s.r0_ * HCN, picks, s.kept_, s.pos0_, err))
+            if (!rt.mtp.defer_rows_standby(s.b_, Rw + (size_t) s.r0_ * HCN, picks, s.kept_, s.pos0_, err))
                 return {Status::Error, err};
         }
         for (int ci = nfull; ci < count; ++ci) {
@@ -193,10 +199,12 @@ Result Session::draft_batch_auto(Session* const* ss, const int* ord, const int32
             int32_t picks[MR] = {};
             for (int r = 0; r < s.rows_; ++r) picks[r] = ch.out[s.r0_ + r];
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
-            if (!rt.mtp.defer_rows(s.b_, Rw + (size_t) s.r0_ * HCN, picks, s.kept_, s.pos0_, err))
+            if (!rt.mtp.defer_rows_standby(s.b_, Rw + (size_t) s.r0_ * HCN, picks, s.kept_, s.pos0_, err))
                 return {Status::Error, err};
         }
         if (n_mtp > 0) {
+            for (int mi = 0; mi < n_mtp; ++mi)
+                if (rt.mtp.kept_end(ss[mtp_ord[mi]]->b_) >= 0) rt.batch_skip_timing_ = true;
             struct HostTh {
                 basalt::core::MtpDrafter& m;
                 float th;
@@ -244,8 +252,11 @@ Result Session::draft_batch_auto(Session* const* ss, const int* ord, const int32
                 }
             }
             rt.mtp.set_ple_session(rt.rsp);
+            if (!rt.mtp.idle(err)) return {Status::Error, err};
+        } else {
+            if (cudaEvent_t ev = rt.mtp.done_event()) cudaStreamWaitEvent(st, ev, 0);
+            else if (!rt.mtp.idle(err)) return {Status::Error, err};
         }
-        if (!rt.mtp.idle(err)) return {Status::Error, err};
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
         if (n_blk == 0 && !rt.commit_settle(dc, err)) return {Status::Error, err};
         return {};

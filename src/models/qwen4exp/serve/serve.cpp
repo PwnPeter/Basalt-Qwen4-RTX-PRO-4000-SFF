@@ -71,8 +71,8 @@ int Engine::init_slots() {
     solo_win_t0_ = solo_round_t0_ = batch_round_t0_ = Clock::time_point{};
     if (auto_drafter) {
         basalt::log::info("basalt serve",
-                          "drafter auto: Arbiter v2 %s <-> MTP active (mtp_window=%lld, think_open=%d/%d, "
-                          "think_close=%d/%d, 4-round prose, struct series lock, 3-way 2x75K routing)",
+                          "drafter auto: Arbiter v4 %s <-> MTP active (mtp_window=%lld, think_open=%d/%d, "
+                          "think_close=%d/%d, zero-tax standby MTP ring, productive block lock, 2x75K recovery, backoff)",
                           dm_on ? "DMTP" : "DFlash-2", (long long) o.mtp_window,
                           think_tags_.open_id, think_tags_.alt_open_id,
                           think_tags_.close_id, think_tags_.alt_close_id);
@@ -274,7 +274,7 @@ void Engine::warm_prompt_path(Session& s) {
     // Exercise the small prefill just beyond the default verifier cutoff before
     // READY. Neither large prompt loads all the kernels used by a short turn.
     int64_t small = basalt::model::flag_default::short_read + 2;
-    const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
+    const bool warmed_small = df_on && (!mtp_on || auto_drafter) && !multi_gpu && ver.zero_doorbell() &&
                               o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
     const bool a = pass(n1);
     const bool b = pass(n2);

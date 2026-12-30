@@ -1,5 +1,8 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "cpu_warm.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -22,11 +25,12 @@
 namespace basalt::core::verify_detail {
 
 #if defined(BASALT_ARCH_X86)
-// layer `c.layer`'s router rows [e0, e1) on the job's tokens
-BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
-    const int NB = c.n_embd / 32, pt = c.n_tok;
-    const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
-    const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+// layer `layer`'s router rows [e0, e1) on `n_tok` q8_1 rows `xq`, writing into `logits[t * n_expert + e]`
+BASALT_TARGET_AVX2_FMA_F16C void warm_logits_at(const CpuWarm& c, int layer, int n_tok, const uint8_t* xq,
+                                                int e0, int e1, float* logits, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32, pt = n_tok;
+    const uint8_t* R = c.rq.data() + (size_t) layer * c.n_expert * (c.n_embd / 2);
+    const float* S = c.rs.data() + (size_t) layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
     constexpr int kTile = 8;
     for (int e = e0; e < e1; ++e) {
@@ -44,7 +48,7 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
                 const __m256i wh = _mm256_cvtepi8_epi16(qh);
                 const float sw = S[(size_t) e * NB + b];
                 for (int t = 0; t < nt; ++t) {
-                    const uint8_t* blk = c.xq + ((size_t) (t0 + t) * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
+                    const uint8_t* blk = xq + ((size_t) (t0 + t) * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
                     uint16_t dh;
                     std::memcpy(&dh, blk, 2);
                     const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
@@ -57,57 +61,79 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
                 __m128 v = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1));
                 v = _mm_add_ps(v, _mm_movehl_ps(v, v));
                 v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
-                c.logits[(size_t) (t0 + t) * c.n_expert + e] = _mm_cvtss_f32(v);
+                logits[(size_t) (t0 + t) * c.n_expert + e] = _mm_cvtss_f32(v);
             }
         }
     }
 }
 #else
-// layer `c.layer`'s router rows [e0, e1) on the job's tokens
-void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
-    const int NB = c.n_embd / 32, pt = c.n_tok;
-    const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
-    const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+// layer `layer`'s router rows [e0, e1) on `n_tok` q8_1 rows `xq`, writing into `logits[t * n_expert + e]`
+void warm_logits_at(const CpuWarm& c, int layer, int n_tok, const uint8_t* xq,
+                    int e0, int e1, float* logits, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32, pt = n_tok;
+    const uint8_t* R = c.rq.data() + (size_t) layer * c.n_expert * (c.n_embd / 2);
+    const float* S = c.rs.data() + (size_t) layer * c.n_expert * NB;
     float out[basalt::kernels::kVerifyDmMaxRows];
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
         for (int t0 = 0; t0 < pt; t0 += basalt::kernels::cpu::MAXT)   // (the dot takes MAXT tokens)
             basalt::kernels::cpu::router_q4_dot_neon(R + (size_t) e * (c.n_embd / 2), S + (size_t) e * NB, NB,
-                                                     c.xq + (size_t) t0 * NB * 36, std::min(pt - t0, basalt::kernels::cpu::MAXT), out + t0);
-        for (int t = 0; t < pt; ++t) c.logits[(size_t) t * c.n_expert + e] = out[t];
+                                                     xq + (size_t) t0 * NB * 36, std::min(pt - t0, basalt::kernels::cpu::MAXT), out + t0);
+        for (int t = 0; t < pt; ++t) logits[(size_t) t * c.n_expert + e] = out[t];
     }
 }
 #endif
 
-// every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
+void warm_score_slice(void* ctx, int layer, int n_tok, const uint8_t* xq,
+                      int e0, int e1, float* logits, const std::atomic<bool>& stop) {
+    const CpuWarm& c = *(const CpuWarm*) ctx;
+    warm_logits_at(c, layer, n_tok, xq, e0, e1, logits, stop);
+}
+
+bool warm_resolve_ssd_extent(void* ctx, int layer, int expert, SsdExpertReq& out) {
+    const CpuWarm& c = *(const CpuWarm*) ctx;
+    if (c.src == nullptr || c.src->pinned(layer, expert)) return false;
+    int fd = -1;
+    uint64_t off = 0;
+    if (!c.src->file_extent(layer, expert, fd, off)) return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    out.expert = expert;
+    out.fd = fd;
+    out.off = off;
+    out.bytes = (size_t) lay.blob_size(layer, expert);
+    out.fallback_blob = nullptr;   // do not touch FileExpertSource::blob() speculatively (avoids inflating read counters)
+    return out.bytes > 0;
+}
+
+void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    warm_logits_at(c, c.layer, c.n_tok, c.xq, e0, e1, c.logits.data(), stop);
+}
+
+// Every token's top k (softmax weights over them), summed per predicted expert only the CPU holds.
+// For RAM-resident experts, warm the single likeliest blob in CPU L3 cache; for file-backed (SSD) experts, submit
+// the top predicted misses to DecodeSsdStager for non-blocking coalesced O_DIRECT NVMe prefetching!
 void warm_select(CpuWarm& c) {
-    const int NE = c.n_expert, K = std::min(c.k, 16);
-    float score[512] = {};
-    for (int t = 0; t < c.n_tok; ++t) {
-        const float* lg = c.logits.data() + (size_t) t * NE;
-        int top[16];
-        float val[16];
-        int m = 0;
-        for (int e = 0; e < NE; ++e) {
-            const float v = lg[e];
-            if (m == K && v <= val[K - 1]) continue;
-            int j = m < K ? m++ : K - 1;
-            while (j > 0 && val[j - 1] < v) { val[j] = val[j - 1]; top[j] = top[j - 1]; --j; }
-            val[j] = v;
-            top[j] = e;
-        }
-        float w[16], sum = 0.0f;
-        for (int j = 0; j < m; ++j) sum += (w[j] = std::exp(val[j] - val[0]));
-        for (int j = 0; j < m; ++j) {
-            const int e = top[j];
-            if (c.res0[e] >= 0 || (c.res1 != nullptr && c.res1[e] >= 0)) continue;   // a GPU holds it
-            score[e] += w[j] / sum;
-        }
+    int cand[16];
+    const int nc = select_warm_candidates(c.logits.data(), c.n_tok, c.n_expert, c.k, c.res0, c.res1, cand, 16);
+    c.blob = nc > 0 ? c.src->resident_blob(c.layer, cand[0]) : nullptr;
+    if (c.blob != nullptr || nc <= 0 || c.ssd_stager == nullptr) return;
+    const auto io_cfg = basalt::prefill::resolve_decode_io_budget(
+        basalt::platform::ram_reserve(), /*any_file=*/true,
+        exp_flag("decode_ssd_io_mbps", -1.0), exp_flag("decode_ssd_io_burst_mib", -1.0),
+        (int) exp_flag("decode_ssd_io_threads", -1.0), (int) exp_flag("decode_ssd_prefetch", -1.0));
+    if (io_cfg.max_prefetch <= 0) return;
+    SsdExpertReq reqs[DecodeSsdStager::kMaxPrefetchSlots];
+    const int limit = std::min(io_cfg.max_prefetch, DecodeSsdStager::kMaxPrefetchSlots);
+    int m = 0;
+    for (int i = 0; i < nc && m < limit; ++i) {
+        SsdExpertReq r;
+        if (warm_resolve_ssd_extent(&c, c.layer, cand[i], r)) reqs[m++] = r;
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    if (m > 0) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const size_t max_blob = (size_t) std::max<uint64_t>(lay.max_blob, lay.blob_bytes(c.layer));
+        c.ssd_stager->start_prefetch(c.layer, reqs, m, max_blob, io_cfg);
+    }
 }
 
 // 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each

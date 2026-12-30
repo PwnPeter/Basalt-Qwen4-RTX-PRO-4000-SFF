@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 #include "context.hpp"
 #include <memory>
 
@@ -85,7 +86,8 @@ int decode(Context& context) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
         vh.n_slots = xcache.slots();
-        ver.set_cpu_warm(drive.d.pool, drive.d.src);
+        if (!drive.d.ssd_stager) drive.d.ssd_stager = std::make_shared<basalt::core::DecodeSsdStager>();
+        ver.set_cpu_warm(drive.d.pool, drive.d.src, drive.d.ssd_stager);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {

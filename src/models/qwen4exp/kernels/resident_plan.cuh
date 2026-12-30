@@ -157,4 +157,205 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
     }
 }
 
+template <int NE_MAX>
+struct Plan64Smem {
+    int32_t ids[64];
+    uint8_t cnt[NE_MAX];
+    uint8_t first[NE_MAX];
+    uint8_t rank[64];
+    int32_t ent[NE_MAX];
+    int32_t wg[2], we[2];
+    unsigned bad_w[2];
+};
+
+// Two-warp resident plan for n_tok <= kGroupMaxEntries and n_tok * KT <= 64 (every active expert has one group).
+// Called only by threads tid in [0, 64) after all s.ids[0..n-1] and s.cnt[0..NE_MAX-1]==0 are visible.
+template <int KT, int BITS, int NE_MAX, class PlanArgs>
+__device__ __forceinline__ void plan_64(int tid, int n_tok, const PlanArgs& p, Plan64Smem<NE_MAX>& s) {
+    const int n = n_tok * KT;
+    const int x = tid < n ? s.ids[tid] : -1;
+    const int32_t slot = tid < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);
+    const unsigned bad_ballot = __ballot_sync(0xffffffffu, tid < n && slot < 0);
+    if ((tid & 31) == 0) s.bad_w[tid >> 5] = bad_ballot;
+    asm volatile("barrier.sync 1, 64;" ::: "memory");
+    if ((s.bad_w[0] | s.bad_w[1]) != 0u) {
+        if (tid == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    if (tid < 32) {
+        for (int c = 0; c < n; c += 32) {
+            const int j = c + tid;
+            const int ex = j < n ? s.ids[j] : -1;
+            unsigned same = __ballot_sync(0xffffffffu, j < n);
+#pragma unroll
+            for (int bit = 0; bit < BITS; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, (ex >> bit) & 1);
+                same &= (ex >> bit) & 1 ? set : ~set;
+            }
+            if (j < n) {
+                const int base = (int) s.cnt[ex];
+                const int r = base + __popc(same & ((1u << tid) - 1u));
+                s.rank[j] = (uint8_t) r;
+                if (r == 0) s.first[ex] = (uint8_t) j;
+                __syncwarp(same);
+                if (tid == __ffs(same) - 1) s.cnt[ex] = (uint8_t) (base + __popc(same));
+            }
+            __syncwarp();
+        }
+    }
+    asm volatile("barrier.sync 1, 64;" ::: "memory");
+    const int lane = tid & 31, w = tid >> 5;
+    const bool is_first = tid < n && (int) s.first[x] == tid;
+    const int wg_mine = is_first ? 1 : 0;
+    const int we_mine = is_first ? (int) s.cnt[x] : 0;
+    int ig = wg_mine, ie = we_mine;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg = __shfl_up_sync(0xffffffffu, ig, o);
+        const int ve = __shfl_up_sync(0xffffffffu, ie, o);
+        if (lane >= o) { ig += vg; ie += ve; }
+    }
+    if (lane == 31) { s.wg[w] = ig; s.we[w] = ie; }
+    asm volatile("barrier.sync 1, 64;" ::: "memory");
+    const int base_g = (w == 1 ? s.wg[0] : 0) + ig - wg_mine;
+    const int base_e = (w == 1 ? s.we[0] : 0) + ie - we_mine;
+    const int groups = s.wg[0] + s.wg[1];
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (is_first) {
+        s.ent[x] = base_e;
+        ptr[base_g] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        start[base_g] = base_e;
+    }
+    asm volatile("barrier.sync 1, 64;" ::: "memory");
+    if (tid < n) {
+        const int at = s.ent[x] + (int) s.rank[tid];
+        dst[at] = tid;
+        tok[at] = tid / KT;
+    }
+    if (tid == 0) {
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
+
+template <int NE_MAX>
+struct Plan128Smem {
+    int32_t ids[128];
+    uint8_t cnt[NE_MAX];
+    uint8_t first[NE_MAX];
+    uint8_t rank[128];
+    int32_t ent[NE_MAX];
+    int32_t wg[4], we[4];
+    unsigned bad_w[4];
+};
+
+// Four-warp resident plan for n_tok * KT <= 128 (e.g. C2 batch windows T=9..16 at K=8). Splits any expert with
+// cnt > kGroupMaxEntries into ceil(cnt / kGroupMaxEntries) groups, bit-identical to resident_plan_block.
+// Called only by threads tid in [0, 128) after all s.ids[0..n-1] and s.cnt[0..NE_MAX-1]==0 are visible.
+template <int KT, int BITS, int NE_MAX, class PlanArgs>
+__device__ __forceinline__ void plan_128(int tid, int n_tok, const PlanArgs& p, Plan128Smem<NE_MAX>& s) {
+    const int n = n_tok * KT;
+    const int x = tid < n ? s.ids[tid] : -1;
+    const int32_t slot = tid < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
+    if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x], 1u);
+    const unsigned bad_ballot = __ballot_sync(0xffffffffu, tid < n && slot < 0);
+    if ((tid & 31) == 0) s.bad_w[tid >> 5] = bad_ballot;
+    asm volatile("barrier.sync 1, 128;" ::: "memory");
+    if ((s.bad_w[0] | s.bad_w[1] | s.bad_w[2] | s.bad_w[3]) != 0u) {
+        if (tid == 0) {
+            p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    if (tid < 32) {
+        for (int c = 0; c < n; c += 32) {
+            const int j = c + tid;
+            const int ex = j < n ? s.ids[j] : -1;
+            unsigned same = __ballot_sync(0xffffffffu, j < n);
+#pragma unroll
+            for (int bit = 0; bit < BITS; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, (ex >> bit) & 1);
+                same &= (ex >> bit) & 1 ? set : ~set;
+            }
+            if (j < n) {
+                const int base = (int) s.cnt[ex];
+                const int r = base + __popc(same & ((1u << tid) - 1u));
+                s.rank[j] = (uint8_t) r;
+                if (r == 0) s.first[ex] = (uint8_t) j;
+                __syncwarp(same);
+                if (tid == __ffs(same) - 1) s.cnt[ex] = (uint8_t) (base + __popc(same));
+            }
+            __syncwarp();
+        }
+    }
+    asm volatile("barrier.sync 1, 128;" ::: "memory");
+    const int lane = tid & 31, w = tid >> 5;
+    const bool is_first = tid < n && (int) s.first[x] == tid;
+    const int cnt_mine = is_first ? (int) s.cnt[x] : 0;
+    const int wg_mine = is_first ? (cnt_mine + kGroupMaxEntries - 1) / kGroupMaxEntries : 0;
+    const int we_mine = cnt_mine;
+    int ig = wg_mine, ie = we_mine;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg = __shfl_up_sync(0xffffffffu, ig, o);
+        const int ve = __shfl_up_sync(0xffffffffu, ie, o);
+        if (lane >= o) { ig += vg; ie += ve; }
+    }
+    if (lane == 31) { s.wg[w] = ig; s.we[w] = ie; }
+    asm volatile("barrier.sync 1, 128;" ::: "memory");
+    int warp_g0 = 0, warp_e0 = 0;
+#pragma unroll
+    for (int pw = 0; pw < 4; ++pw) {
+        if (pw < w) { warp_g0 += s.wg[pw]; warp_e0 += s.we[pw]; }
+    }
+    const int base_g = warp_g0 + ig - wg_mine;
+    const int base_e = warp_e0 + ie - we_mine;
+    const int groups = s.wg[0] + s.wg[1] + s.wg[2] + s.wg[3];
+    const long long capx = p.capx;
+    int32_t* counts = p.plan;
+    int32_t* start = p.plan + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+    int32_t* start2 = p.plan + ptr_off + 4 * capx;
+    if (is_first) {
+        s.ent[x] = base_e;
+        const unsigned long long addr =
+            (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+        for (int q = 0; q < wg_mine; ++q) {
+            ptr[base_g + q] = addr;
+            start[base_g + q] = base_e + q * kGroupMaxEntries;
+        }
+    }
+    asm volatile("barrier.sync 1, 128;" ::: "memory");
+    if (tid < n) {
+        const int at = s.ent[x] + (int) s.rank[tid];
+        dst[at] = tid;
+        tok[at] = tid / KT;
+    }
+    if (tid == 0) {
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+    }
+}
+
 }  // namespace basalt::kernels

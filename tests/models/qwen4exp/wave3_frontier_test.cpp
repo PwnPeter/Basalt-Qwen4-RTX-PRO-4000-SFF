@@ -10,6 +10,7 @@
 #include "models/qwen4exp/prefill/io_budget_pacer.hpp"
 #include "models/qwen4exp/serve/hot_expert_stickiness.hpp"
 #include "models/qwen4exp/serve/tier_rank.hpp"
+#include "models/qwen4exp/serve/swap_stage.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -103,6 +104,15 @@ void test_io_budget_pacer_policy_and_token_bucket() {
         check(pacer.paced_ops() == 6 && pacer.paced_bytes() == 12 * MB && pacer.paced_wait_ns() == 1000000ull,
               "IoBudgetPacer bucket: telemetry tracks exact ops, bytes, and wait_ns");
 
+        IoBudgetPacer lanes;
+        lanes.configure(cfg);
+        check(lanes.reserve_delay_ns(8 * MB, 0) == 0 && lanes.reserve_delay_ns(2 * MB, 0) == 1000000,
+              "concurrent readers get one burst even at clock origin");
+        (void) lanes.reserve_delay_ns(8 * MB, t0);
+        check(lanes.reserve_delay_ns(2 * MB, t0 - 1) == 1000000 &&
+                  lanes.reserve_delay_ns(2 * MB, t0) == 2000000,
+              "out-of-order reader timestamps preserve the shared deficit");
+
         // Huge single-blob cap: even under extreme 1 MB/s override, wait is clamped to kMaxSinglePaceNs (200 ms).
         IoBudgetConfig tiny;
         tiny.rate_bytes_per_sec = 1 * MB;
@@ -112,6 +122,53 @@ void test_io_budget_pacer_policy_and_token_bucket() {
         const uint64_t clamped = pacer.reserve_delay_ns(2 * MB, t0);
         check(clamped == kMaxSinglePaceNs, "IoBudgetPacer bucket: single sleep clamped to 200 ms heartbeat cap");
     }
+}
+
+void test_swap_stage() {
+    using basalt::core::kStageAlign;
+    using basalt::models::qwen4exp::serve::SwapStage;
+    struct Source {
+        alignas(kStageAlign) uint8_t spare[kStageAlign]{};
+        uint64_t pos = kStageAlign, place = 0;
+        bool free = true;
+        int returns = 0;
+        uint64_t pinned_bytes() const { return sizeof(spare); }
+        bool file_extent(int, int e, int& fd, uint64_t& offset) {
+            fd = 9;
+            offset = pos;
+            return e == 1;
+        }
+        uint8_t* spare_take(int, uint64_t& off, int) {
+            if (!free) return nullptr;
+            free = false;
+            off = place;
+            return spare;
+        }
+        void spare_return(int, uint64_t off) {
+            check(off == place && !free, "only return the borrowed spare");
+            free = true;
+            ++returns;
+        }
+    } src;
+    SwapStage a, b;
+    check(!a.reserve(src, 0, 0, kStageAlign) && !a.reserve(src, 0, 1, kStageAlign - 1) && src.free,
+          "resident and partial-page blobs bypass direct staging");
+    src.pos = 7;
+    check(!a.reserve(src, 0, 1, kStageAlign) && src.free, "unaligned file offsets need the normal copy");
+    src.pos = kStageAlign;
+    src.place = kStageAlign;
+    check(!a.reserve(src, 0, 1, kStageAlign) && src.free && src.returns == 1,
+          "a spare outside the pinned prefix is returned");
+    src.place = 0;
+    check(a.reserve(src, 0, 1, kStageAlign) && a.dst == src.spare && !a.ready && a.fd == 9 &&
+              a.bytes == kStageAlign && a.pos == kStageAlign && !b.reserve(src, 0, 1, kStageAlign),
+          "an exact file extent owns its spare exclusively through read and upload");
+    a.release(src, 0);
+    a.release(src, 0);
+    check(src.returns == 2 && b.reserve(src, 0, 1, kStageAlign), "a failed read releases its spare exactly once");
+    b.ready = true;
+    b.release(src, 0);
+    check(!b.ready && !b.dst && src.free && src.returns == 3, "upload completion clears the staged source");
 }
 
 void test_hot_expert_stickiness_and_tier_rank() {
@@ -359,6 +416,7 @@ void test_wave3_kernel_bit_exact_references() {
 
 int main() {
     test_io_budget_pacer_policy_and_token_bucket();
+    test_swap_stage();
     test_hot_expert_stickiness_and_tier_rank();
     test_wave3_kernel_bit_exact_references();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);

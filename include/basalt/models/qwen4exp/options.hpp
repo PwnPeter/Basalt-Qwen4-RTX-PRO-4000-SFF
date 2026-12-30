@@ -145,6 +145,14 @@ inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
 }
 
+/// When both DMTP and MTP are present, single-card auto serving needs the plain block for independent proposals.
+inline bool select_dmtp(const Options& o, bool has_dflash2) {
+    using basalt::program::GpuMode;
+    if (o.gpus.mode != GpuMode::One && o.gpus.mode != GpuMode::Peer) return false;
+    if (!o.drafter.empty() && o.drafter != "auto") return o.drafter == "dmtp";
+    return !(o.serve && o.gpus.mode == GpuMode::One && has_dflash2);
+}
+
 /// The MTP drafter drafts alone (no block drafter beside it or in its place), once the drafter is decided.
 inline bool mtp_drafts_alone(const Options& o) { return !o.mtp.empty() && o.spec >= 2 && o.dflash2.empty() && o.dmtp.empty(); }
 

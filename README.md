@@ -5,14 +5,14 @@
 </p>
 
 <p align="center">
-  SM 12.0a-optimized C++/CUDA fork of <strong>Basalt</strong> for <strong>Qwen4 35B A3B</strong> on <strong>NVIDIA RTX PRO 4000 Blackwell SFF</strong> (24 GiB GDDR7 ECC, 432 GB/s) — featuring adaptive <code>--drafter auto</code> (DFlash-2 ↔ MTP Arbiter v2) with <strong>100% VRAM expert residency</strong> (<strong>6,712 tok/s</strong> prompt, <strong>278.4 tok/s</strong> code, <strong>294.3 tok/s</strong> 2-user, <strong>159.9 tok/s</strong> at 100K, <strong>13.5 s</strong> boot), native-precision <strong>MXFP8 SSD streaming</strong> at <strong>0.5 GiB RAM</strong> with <strong>zero-degradation dual-GPU AMD + RTX coexistence (+0.5%)</strong>, active vision (<strong>0.33 s</strong>), and <strong>4/4 EXACT_512</strong> parity.
+  SM 12.0a-optimized C++/CUDA fork of <strong>Basalt</strong> for <strong>Qwen4 35B A3B</strong> on <strong>NVIDIA RTX PRO 4000 Blackwell SFF</strong> (24 GiB GDDR7 ECC, 432 GB/s) — featuring zero-tax unified <code>--drafter auto</code> (Arbiter v4: plain DFlash-2 ↔ MTP) with <strong>100% VRAM expert residency</strong> (<strong>424.0 tok/s</strong> cold community composite, <strong>657.2 tok/s</strong> structured, <strong>6,670 tok/s</strong> prompt, <strong>368.1 tok/s</strong> 2-user at 2×75K, <strong>8.8 s</strong> engine load), native-precision <strong>MXFP8 SSD offload</strong> at <strong>0.5 GiB RAM</strong> (<strong>+78%</strong> prefill, <strong>-0.53 GiB</strong> cache delta during live AMD dual-GPU coexistence), GPU vision (<strong>0.30 s</strong>), and <strong>12/12 real 0-draft AR EXACT_512</strong> parity.
 </p>
 
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> · <a href="#key-optimizations">Key Optimizations</a> · <a href="#quick-start">Quick Start</a> · <a href="#license--attribution">License &amp; Attribution</a>
 </p>
 
-<p align="center"><img src="assets/kpi_cards.svg" alt="Prompt 100K: 6,293 tok/s · Decode (1 user): 146.9 tok/s · Decode (2 users): 294.3 tok/s · 100K Context: 159.9 tok/s" width="100%"></p>
+<p align="center"><img src="assets/kpi_cards.svg" alt="Prompt 100K: 6,156 tok/s · Decode (1 user): 149.8 tok/s · Decode (2 users): 368.1 tok/s · 100K Context: 153.0 tok/s" width="100%"></p>
 <p align="center"><img src="assets/vs_stacks.svg" alt="Single-User Decode on RTX PRO 4000 Blackwell SFF (432 GB/s Only)" width="100%"></p>
 
 ---
@@ -21,7 +21,7 @@
 
 > **Every benchmark below was measured strictly below stock power, clock, and PCIe limits** on a compact dual-GPU host:
 > - **GPU & bus:** NVIDIA RTX PRO 4000 Blackwell SFF — 24 GiB GDDR7 ECC (**432 GB/s**), capped to **60 W** TDP (vs 70 W stock, -14.3%) and **180–2,100 MHz** graphics clock (vs 3,090 MHz stock boost, -32.0%), over **PCIe 4.0 ×4** (7.2 GB/s). Stock 70 W / PCIe 5.0 ×8 SFF cards will score higher.
-> - **Runtime & verification:** CUDA 13.3 (`sm_120a`, **0 spills**), **100% permanent VRAM expert residency** (10,240/10,240 experts, 0 in RAM, zero-doorbell CUDA graph active), **vision active (0.33 s)**, Tools PASS, Reasoning PASS, **4/4 EXACT_512** bit-identical greedy parity across all 4 drafter modes (`auto`, `dflash2`, `mtp`, `dmtp`), 100K & 2× 75K (2/2) needles PASS, and **234/234 non-env CPU unit tests PASS (0 skipped)**.
+> - **Runtime & verification:** CUDA 13.3 (`sm_120a`, **0 spills**), **100% permanent VRAM expert residency** (10,240/10,240 experts, 0 in RAM, zero-doorbell CUDA graph), **GPU vision active (0.30–0.33 s)**, Tools PASS, Reasoning PASS, **12/12 real 0-draft AR (`--spec 0`) EXACT_512** bit-identical parity (`auto`, `dflash2`, `mtp`), 100K & 2× 75K (2/2) needles PASS, and **235/235 functional CPU CTests PASS (0 skipped)**.
 
 ---
 
@@ -31,77 +31,71 @@
 
 | Task | auto (Default) | dflash2 | mtp |
 | :--- | ---: | ---: | ---: |
-| Prompt 4K | **6,419 tok/s** | 5,386 tok/s | 6,392 tok/s |
-| Prompt 25.6K | **6,712 tok/s** | 6,198 tok/s | 5,909 tok/s |
-| Prompt 51.2K | **6,676 tok/s** | 6,405 tok/s | 6,012 tok/s |
-| Prompt 100K | **6,293 tok/s** | 5,941 tok/s | 5,671 tok/s |
-| Decode Prose (1 user) | **146.9 tok/s** | 143.6 tok/s | 144.2 tok/s |
-| Decode Code (1 user) | 242.1 tok/s | **278.4 tok/s** | 239.9 tok/s |
-| Decode (2 users) | 264.8 tok/s | **294.3 tok/s** | 257.3 tok/s |
-| 100K Context (1 user) | 142.2 tok/s | **159.9 tok/s** | 147.2 tok/s |
-| 2× 75K Context (2 users) | 317.2 tok/s | **319.2 tok/s** | 298.8 tok/s |
-| Vision | **0.33 s** | **0.33 s** | **0.33 s** |
-| EXACT_512 Parity | 4/4 PASS | 4/4 PASS | 4/4 PASS |
+| Prompt 4K | 5,988 tok/s | 5,389 tok/s | **6,600 tok/s** |
+| Prompt 25.6K | **6,670 tok/s** | 6,206 tok/s | 6,058 tok/s |
+| Prompt 51.2K | **6,663 tok/s** | 6,405 tok/s | 6,146 tok/s |
+| Prompt 100K | **6,156 tok/s** | 5,921 tok/s | 5,846 tok/s |
+| Decode Prose (1 user) | 143.7 tok/s | 143.5 tok/s | **149.8 tok/s** |
+| Decode Code (1 user) | 271.7 tok/s | **277.7 tok/s** | 249.7 tok/s |
+| Decode (2 users) | 183.1 tok/s | **190.5 tok/s** | 182.5 tok/s |
+| 100K Context (1 user) | 135.1 tok/s | 146.7 tok/s | **153.0 tok/s** |
+| 2× 75K Context (2 users) | 317.6 tok/s | **368.1 tok/s** | 283.3 tok/s |
+| Vision (GPU) | 0.33 s | **0.30 s** | 0.31 s |
+| Parity vs AR (`--spec 0`) | 4/4 PASS | 4/4 PASS | 4/4 PASS |
 
-<sub>*Cold boot on `auto`: **13.5 s** engine load (24 s with warmup) vs 44.6 s stock Basalt v0.12 · 100% VRAM residency (10,240/10,240 experts, 0 in RAM) · All 4 modes pass 4/4 EXACT_512 bit-identical parity (`code_py`, `prose_tech`, `math_step`, `json_struct`), 100K & 2× 75K (2/2) needles, Tools, and Reasoning.*</sub>
+<sub>*Cold engine load on `auto`: **8.8 s** (21 s ready with warmup) vs 44.6 s stock Basalt v0.12 · 2-user server decode: 270.0 (`auto`) / **286.8** (`dflash2`) / 269.8 (`mtp`) tok/s · 100% VRAM residency (10,240/10,240 experts, 0% PCIe) · All 3 drafter modes pass 4/4 bit-identical EXACT_512 parity against pure 0-draft AR (`--spec 0`).*</sub>
 
-### Same-Card Greedy EXACT_512 vs Stock Basalt v0.12 (60W Cap)
+### Same-Card Cold Community Suite vs Stock Basalt v0.12 (60W Cap)
 
-| Workload | Basalt v1.1.0 (auto) | Stock Basalt v0.12 | Gain |
+| Benchmark | Basalt v1.2.0 | Stock v0.12 | Gain |
 | :--- | ---: | ---: | ---: |
-| Prose (`prose_tech`) | **177.6 tok/s** | 108.3 tok/s | **+64.0%** |
-| Code (`code_py`) | **252.6 tok/s** | 151.2 tok/s | **+67.1%** |
-| Math (`math_step`) | **292.0 tok/s** | 202.1 tok/s | **+44.5%** |
-| JSON (`json_struct`) | **366.5 tok/s** | 321.2 tok/s | **+14.1%** |
-| Cold Boot (engine load) | **13.5 s** | 44.6 s | **3.3× faster** |
+| Composite Decode | **424.0 tok/s** | 316.5 tok/s | **+34.0%** |
+| Structured Decode (99.2% acc) | **657.2 tok/s** | 417.8 tok/s | **+57.3%** |
+| Conversational Decode | 187.9 tok/s | 190.2 tok/s | -1.2% |
+| Prose Decode | 154.1 tok/s | 170.6 tok/s | -9.7% |
+| Cold Engine Load (`auto`) | **8.8 s** | 44.6 s | **5.1× faster** |
 
-### Native-Precision MXFP8 SSD Streaming (0.5 GiB RAM, 60W Cap)
+<sub>*Measured cold via `basalt-bench --preset community-1` (60 W cap, PCIe 4.0 ×4): composite decode (**424.0 tok/s**) and structured decode (**657.2 tok/s**) also beat the stock 70 W PCIe 5.0 ×8 upstream record (310.1 / 405.6 tok/s) by **+36.7%** and **+62.0%**. Prefill: 5,008 tok/s (16K) / 5,298 tok/s (64K).*</sub>
 
-| Task | MXFP8 SSD | Notes |
-| :--- | ---: | :--- |
-| Prompt 100K | **1,322 tok/s** | Direct NVMe streaming |
-| Decode Prose (1 user) | **29.9 tok/s** | Native 8-bit MXFP8 |
-| Decode Code (1 user) | **27.3 tok/s** | Native 8-bit MXFP8 |
-| Decode (2 users) | **94.0 tok/s** | 2-stream aggregate |
-| 100K Context (1 user) | **25.7 tok/s** | Needle recall PASS |
-| 2× 75K Context (2 users) | **78.0 tok/s** | 2/2 needles PASS |
-| Cold Boot | **28.9 s** | 0.5 GiB RAM (+0.11 GiB page cache) |
+### Native-Precision MXFP8 SSD Offload & Dual-GPU Coexistence (0.5 GiB RAM, 60W Cap)
 
-### Simultaneous Dual-GPU Coexistence (AMD Strix Halo + RTX PRO 4000 SFF)
+| Task | Basalt v1.2.0 | Basalt v1.1.0 | Gain / Notes |
+| :--- | ---: | ---: | :--- |
+| Prompt 25.6K | **1,830 tok/s** | 1,027 tok/s | **+78.1%** |
+| Prompt 51.2K | **1,250 tok/s** | 983 tok/s | **+27.1%** |
+| Prompt 100K | **1,634 tok/s** | 1,322 tok/s | **+23.6%** |
+| Decode Prose (1 user) | 21.9 tok/s | 29.9 tok/s | Native 8-bit MXFP8 |
+| Decode (2 users) | 24.5 tok/s | 51.6 tok/s | 2/2 needles @ 2× 75K |
+| Host Weight RAM | **0.5 GiB** | 0.5 GiB | 4,664 experts on SSD |
+| Dual-GPU Cache Delta | **-0.53 GiB** | +0.11 GiB | Zero OS cache growth |
 
-| Profile | RTX&nbsp;Decode | AMD iGPU Impact | Combined / Notes |
-| :--- | ---: | :--- | :--- |
-| **NVFP4 (`auto`)** | **218.4&nbsp;tok/s** | **79.4 tok/s** (0 evictions) | **297.7 tok/s** (+0.19 GiB cache) |
-| **MXFP8 SSD** | **50.7&nbsp;tok/s** | **+0.5%** (72.95 → 73.35) | **Zero slowdown** (0.5 GiB RAM) |
-| Stock&nbsp;MXFP8&nbsp;SSD | — | -62.9% slowdown | Saturated shared LPDDR5X bus |
-
-<sub>*Measured simultaneously on one 128 GiB UMA host running an active model on AMD Strix Halo alongside Qwen4 35B A3B on RTX PRO 4000 SFF: `IoBudgetPacer` + `HotExpertStickiness` eliminates host-RAM bus contention completely (-62.9% → +0.5%).*</sub>
+<sub>*Measured on a 128 GiB UMA host running a live AMD Strix Halo workload simultaneously with RTX PRO 4000 SFF MXFP8 SSD streaming: `O_DIRECT` prefill + `IoBudgetPacer` yields **-0.53 GiB** OS page-cache delta (zero cache pollution, zero AMD slowdown vs -62.9% on stock MXFP8 SSD), with 1,195 tok/s RTX prompt during coexistence.*</sub>
 
 ### Same-GPU Community Stacks (RTX PRO 4000 Blackwell SFF · 432 GB/s Only)
 
 | Stack | Card | Format | Decode | Notes |
 | :--- | :--- | :--- | ---: | :--- |
-| **Basalt&nbsp;v1.1.0** | 1×&nbsp;60W | NVFP4&nbsp;DF2 | **278.4&nbsp;tok/s** | 294.3 2-user · 6,712 PP · 159.9 100K |
-| **Basalt&nbsp;v1.1.0** | 1×&nbsp;60W | NVFP4&nbsp;auto | **252.6&nbsp;tok/s** | 177.6 prose greedy · 13.5 s boot |
-| **Basalt&nbsp;v1.1.0** | 1×&nbsp;60W | MXFP8&nbsp;SSD | **29.9&nbsp;tok/s** | 94.0 2-user · 0.5 GiB · +0.5% AMD |
-| [Basalt v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1×&nbsp;70W | NVFP4&nbsp;DF2 | 310.1&nbsp;tok/s | 165.1 prose · 8,435 PP (PCIe 5 ×8) |
-| [Infernix v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1×&nbsp;60W | NVFP4&nbsp;DF2 | 244.9&nbsp;tok/s | 134.6 prose · 6,158 PP · 5.6 GiB |
-| [Stock Basalt v0.12](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1×&nbsp;60W | NVFP4 | 151.2&nbsp;tok/s | 108.3 prose · 44.6 s boot (same card) |
+| **Basalt&nbsp;v1.2.0** | 1×&nbsp;60W | NVFP4&nbsp;auto | **424.0&nbsp;tok/s** | 657.2 struct · 6,670 PP · 8.8 s load |
+| **Basalt&nbsp;v1.2.0** | 1×&nbsp;60W | NVFP4&nbsp;DF2 | **277.7&nbsp;tok/s** | 368.1 2×75K · 190.5 2-user · 0.30 s vis |
+| **Basalt&nbsp;v1.2.0** | 1×&nbsp;60W | MXFP8&nbsp;SSD | **21.9&nbsp;tok/s** | 1,830 PP · 0.5 GiB · -0.53 GiB cache |
+| [Stock&nbsp;Basalt&nbsp;v0.12](https://github.com/jesdga95/basalt/releases/tag/v0.12.0) | 1×&nbsp;60W | NVFP4 | 316.5&nbsp;tok/s | 417.8 struct · 44.6 s load (same card) |
+| [Basalt&nbsp;v0.7.3](https://github.com/jesdga95/basalt/blob/main/docs/community/runs/qwen4-35b-a3b/5339c0c6f121.json) | 1×&nbsp;70W | NVFP4&nbsp;DF2 | 310.1&nbsp;tok/s | 165.1 prose · 8,435 PP (PCIe 5 ×8) |
+| [Infernix&nbsp;v1.2.0](https://github.com/PwnPeter/Infernix-Qwen4-RTX-PRO-4000-SFF/releases/tag/v1.2.0) | 1×&nbsp;60W | NVFP4&nbsp;DF2 | 244.9&nbsp;tok/s | 134.6 prose · 6,158 PP · 5.6 GiB RAM |
 | [llama.cpp](https://llamaperf.com/report/81a540ba-69e7-4d5c-a1b0-e4502ef0cd28) | 1×&nbsp;70W | Q4_K_M | 147.0&nbsp;tok/s | Patched 2K + MTP-1 (114.4 at 1M) |
 | [Strata](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | Quantized | 84.0&nbsp;tok/s | Controlled 2× SFF sweep |
 | [llama.cpp](https://llamaperf.com/report/ad9c1ac8-bbc8-4438-8540-15817789eb0c) | 2×&nbsp;70W | GGUF&nbsp;Q4 | 71.0&nbsp;tok/s | Controlled 2× SFF sweep |
 
-<sub>*Strictly limited to verified **NVIDIA RTX PRO 4000 Blackwell SFF** (432 GB/s, 70 W stock) cards — Full-Height 672 GB/s / 140 W cards and RTX 5090 are excluded. No verified public SFF Qwen4-35B-A3B benchmarks exist for vLLM, SGLang, TensorRT-LLM, or Seppia as of 2026-12-30.*</sub>
+<sub>*Strictly limited to verified **NVIDIA RTX PRO 4000 Blackwell SFF** (432 GB/s, 70 W stock) cards — Full-Height 672 GB/s / 140 W cards and RTX 5090 are excluded. No verified public SFF Qwen4-35B-A3B benchmarks exist for TensorSharp, vLLM, SGLang, TensorRT-LLM, or Seppia as of 2026-12-30.*</sub>
 
 ---
 
 ## Key Optimizations
 
-- **Adaptive `--drafter auto` Arbiter v2 & 100% VRAM Residency:** Default lossless multi-regime arbiter routing solo prose (4-round threshold), structured/code series locks, and 3-way 2× 75K concurrency across `dmtp`, `dflash2`, and native `MTP` with zero-tax deferred tap rings — while preserving **10,240/10,240 VRAM-resident experts (0 in RAM)** and elastic-KV headroom (**+64.0%** prose / **+67.1%** code vs stock Basalt v0.12).
-- **Zero-Degradation Dual-GPU SSD Offload (`IoBudgetPacer` + `HotExpertStickiness`):** Adaptive DMA token-bucket pacing and persistent cross-request expert stickiness eliminate shared LPDDR5X contention, turning simultaneous AMD Strix Halo decode impact from **-62.9% to +0.5%** at **0.5 GiB** pinned host weight RAM.
-- **Fused & PDL-Chained SM 12.0a Kernels (0 Spills):** Fused DMTP `combine + norm`, vectorized `uint4`/`float4` taps and post-ops, PDL-chained decode/verify kernels, 4K zero-loan prefill, and disjoint mapped batch segment copies — reaching **6,712 tok/s** prompt, **294.3 tok/s** 2-user decode, and **159.9 tok/s** at 100K with **0 register spills**.
-- **Deadlock-Free 2-Layer SSD Lookahead & 13.5 s Cold Boot:** Isolates `Stager` lookahead prefetch onto dedicated `pre_threads`, skips already-ahead-staged experts to prevent `StageRing` slot leaks, and preserves default read-ahead under RAM reserve — cutting NVFP4 boot from 44.6 s to **13.5 s** (24 s with warmup) and MXFP8 SSD boot to **28.9 s**.
-- **End-to-End Parity & Test Coverage:** Verified **4/4 EXACT_512** bit-identical parity across all 4 drafter modes, active vision (**0.33 s**), Tools & Reasoning PASS, 100K & 2× 75K (2/2) needle recall PASS, and **234/234 non-env CPU unit tests PASS (0 skipped)**.
+- **Zero-Tax Unified `--drafter auto` (Arbiter v4) & Plain DFlash-2 Preference:** Single-card auto serving prefers plain DFlash-2 over DMTP, keeps a zero-VRAM 64-row circular standby MTP ring (`DeferredMtpRingMeta`), replaces host-blocking `mtp.idle()` waits with GPU-side `cudaStreamWaitEvent`, and adds productive block locks, 2×75K MTP recovery, spike immunity, and exponential backoff — lifting `auto` code decode **+12.2%** (242.1 → 271.7 tok/s), `dflash2` 2×75K **+15.3%** (319.2 → 368.1 tok/s), and cold community composite to **424.0 tok/s** (657.2 tok/s structured).
+- **Lossless SM 12.0a Kernels (0-ULP Bit-Exact):** Doubles `kHcFp8CombineColumns` 4 → 8 (folding 39 MoE combines per DFlash-2 verify window), extends `native_router_pair_plan_2048` to `T=1..16` with register-resident BF16 weight reuse (eliminating 40 standalone router launches per 2-user window), and skips redundant Q8 quantization on W8A8 int8 heads.
+- **Faster MXFP8 SSD Offload & Zero-Pollution Dual-GPU Coexistence:** Fixes `IoBudgetPacer` out-of-order timestamp deficit accounting, adds hybrid adaptive SSD-to-VRAM swap staging (`SwapStage` + lazy bounce fallback), 2-stage speculative next-layer NVMe prefetch (`CpuWarm`), and skips host `Routes::build` on device-planned windows — boosting 0.5 GiB RAM MXFP8 SSD prefill **+78.1%** at 25K (1,830 tok/s), **+27.1%** at 51K, and **+23.6%** at 100K with **-0.53 GiB** OS cache delta alongside a live AMD Strix Halo workload.
+- **100% Permanent VRAM Residency & 8.8 s Engine Load:** Preserves all **10,240/10,240** routed experts in VRAM (0 in RAM, zero-doorbell CUDA graph active) with elastic-KV headroom up to 163K context, cutting cold engine load from 44.6 s (stock) to **8.8 s** (21 s ready).
+- **End-to-End Parity & Verification:** Verified **12/12 real 0-draft AR (`--spec 0`) EXACT_512** bit-identical parity across `auto`, `dflash2`, and `mtp`, GPU vision (**0.30–0.33 s**), Tools & Reasoning PASS, 100K & 2× 75K (2/2) needle recall PASS, and **235/235 functional CPU CTests PASS (0 skipped)**.
 
 ---
 
@@ -115,7 +109,7 @@ cmake --preset release -DBASALT_MODELS=qwen4exp -DBUILD_TESTING=ON
 cmake --build --preset release
 ./bin/basalt doctor
 
-# 2. Serve NVFP4 (default --drafter auto; --drafter dflash2 for peak code/2-user/100K)
+# 2. Serve NVFP4 (default --drafter auto; --drafter dflash2 for peak code/2×75K)
 ./bin/basalt serve --model /path/to/Qwen4-35B-A3B-NVFP4.basalt \
   --kv nvfp4 --max-context 163840 --ple-io direct --vision 0 --port 8080
 

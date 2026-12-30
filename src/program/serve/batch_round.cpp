@@ -20,11 +20,12 @@
 
 namespace basalt::program::serve {
 
-// A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
+// DraftCost prices asymmetric concurrent draft rows into exact dense batch graphs by default;
+// set BASALT_EXP_DRAFT_COST=0 to revert to uniform symmetric per-slot caps for A/B comparison.
 static bool draft_cost_on() {
     static const bool on = [] {
         const char* v = std::getenv("BASALT_EXP_DRAFT_COST");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] != '0';
     }();
     return on;
 }

@@ -55,8 +55,81 @@ uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
 }
 
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {
-    std::lock_guard<std::mutex> guard(from_mu_);
-    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
+    }
+    drop_deferred(sess);
+}
+
+void Dflash2Drafter::drop_deferred(int sess) {
+    if (sess >= 0 && (size_t) sess < deferred_.size()) deferred_[(size_t) sess].meta.clear();
+}
+
+int Dflash2Drafter::deferred_count(int sess) const {
+    return (sess >= 0 && (size_t) sess < deferred_.size()) ? deferred_[(size_t) sess].meta.size() : 0;
+}
+
+bool Dflash2Drafter::defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                                const uint16_t* taps_override) {
+    if (n <= 0) return true;
+    if (sess < 0 || (size_t) sess >= deferred_.size() || row0 < 0 || row0 + n > lane_[0].rows) {
+        err = "dflash2: deferred tap copy outside the drafter's rows";
+        return false;
+    }
+    DeferredTapBuf& d = deferred_[(size_t) sess];
+    const int64_t ld = tap_ld();
+    if (d.buf == nullptr) {
+        bool ok = true;
+        const size_t bytes = (size_t) DeferredTapRingMeta::kCap * (size_t) ld * sizeof(uint16_t);
+        d.buf = static_cast<uint16_t*>(dev(bytes, ok));
+        if (!ok || d.buf == nullptr) {
+            err = "dflash2: out of device memory for deferred tap ring";
+            return false;
+        }
+    }
+    DeferredTapRingMeta::CopySpan spans[2];
+    const int ns = d.meta.push(pos, n, spans);
+    const uint16_t* src_base = (taps_override != nullptr ? taps_override : lane_[0].taps) + (size_t) row0 * (size_t) ld;
+    for (int k = 0; k < ns; ++k) {
+        const cudaError_t e =
+            cudaMemcpyAsync(d.buf + (size_t) spans[k].dst_row * (size_t) ld,
+                            src_base + (size_t) spans[k].src_off * (size_t) ld,
+                            (size_t) spans[k].len * (size_t) ld * sizeof(uint16_t), cudaMemcpyDefault, s);
+        if (e != cudaSuccess) {
+            err = std::string("dflash2: defer_taps: ") + cudaGetErrorString(e);
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Dflash2Drafter::flush_deferred(int sess, cudaStream_t s, std::string& err) {
+    if (sess < 0 || (size_t) sess >= deferred_.size()) return true;
+    DeferredTapBuf& d = deferred_[(size_t) sess];
+    if (d.meta.empty()) return true;
+    if (!has_rings(sess)) {
+        err = "dflash2: flush_deferred for a session without its rings";
+        return false;
+    }
+    DeferredTapRingMeta::FlushSpan spans[2];
+    bool had_overflow = false;
+    int64_t first_pos = 0;
+    const int ns = d.meta.take_flush(spans, had_overflow, first_pos);
+    if (had_overflow) forget_before(sess, first_pos);
+    const int64_t ld = tap_ld();
+    const int srows = lane_[0].scratch_rows > 0 ? std::min(lane_[0].rows, lane_[0].scratch_rows) : lane_[0].rows;
+    const int step = std::max(1, srows);
+    for (int k = 0; k < ns; ++k) {
+        for (int off = 0; off < spans[k].len; off += step) {
+            const int cnt = std::min(step, spans[k].len - off);
+            if (!commit(0, sess, 0, cnt, spans[k].pos0 + off, s, err,
+                        d.buf + (size_t) (spans[k].ring_row + off) * (size_t) ld))
+                return false;
+        }
+    }
+    return true;
 }
 
 void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
@@ -112,8 +185,71 @@ bool Dflash2Drafter::device_taps(Lane& ln, const uint16_t* taps, int row0, int n
     return true;
 }
 
+bool Dflash2Drafter::prompt_commit_pending() const {
+    if (!prompt_done_pending_ || prompt_done_ev_ == nullptr) return false;
+    return cudaEventQuery(prompt_done_ev_) == cudaErrorNotReady;
+}
+
+bool Dflash2Drafter::wait_prompt_commit(cudaStream_t s, std::string& err) {
+    if (!prompt_done_pending_ || prompt_done_ev_ == nullptr) return true;
+    const cudaError_t q = cudaEventQuery(prompt_done_ev_);
+    if (q == cudaSuccess) {
+        prompt_done_pending_ = false;
+        return true;
+    }
+    if (q != cudaErrorNotReady) {
+        err = std::string("dflash2: querying prompt commit event: ") + cudaGetErrorString(q);
+        return false;
+    }
+    if (s != own_ && cudaStreamWaitEvent(s, prompt_done_ev_, 0) != cudaSuccess) {
+        err = std::string("dflash2: waiting on prompt commit event: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::sync_prompt_commit(std::string& err) {
+    if (prompt_done_pending_) {
+        prompt_done_pending_ = false;
+        const cudaError_t st = prompt_done_ev_ != nullptr ? cudaEventSynchronize(prompt_done_ev_)
+                                                          : cudaStreamSynchronize(own_);
+        if (st != cudaSuccess) {
+            err = std::string("dflash2: syncing async prompt commit: ") + cudaGetErrorString(st);
+            return false;
+        }
+    }
+    if (early_pending_) {
+        early_pending_ = false;
+        const cudaError_t st = early_done_ != nullptr ? cudaEventSynchronize(early_done_)
+                                                      : cudaStreamSynchronize(early_);
+        if (st != cudaSuccess) {
+            err = std::string("dflash2: syncing early commit: ") + cudaGetErrorString(st);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Dflash2Drafter::wait_early_commit(cudaStream_t s, std::string& err) {
+    if (!early_pending_ || early_done_ == nullptr) return true;
+    const cudaError_t q = cudaEventQuery(early_done_);
+    if (q == cudaSuccess) {
+        early_pending_ = false;
+        return true;
+    }
+    if (q != cudaErrorNotReady) {
+        err = std::string("dflash2: querying early commit event: ") + cudaGetErrorString(q);
+        return false;
+    }
+    if (s != early_ && cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
+        err = std::string("dflash2: waiting on early commit event: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                            const uint16_t* taps_override) {
+                            const uint16_t* taps_override, bool async_commit) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > lane_[lane].rows) {
         err = "dflash2: a commit outside the drafter's rows";
@@ -124,18 +260,55 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         const int step = lane_[1].scratch_rows;
         for (int off = 0; off < n; off += step) {
             const int cnt = std::min(step, n - off);
-            if (!commit(1, sess, row0 + off, cnt, pos + off, s, err, taps_override)) return false;
+            const bool last_slice = (off + step >= n);
+            // Keep intermediate sub-slices pipelined on own_ without stalling host between slices;
+            // only the final sub-slice syncs (or records prompt_done_ev_ when async_commit is true).
+            if (!commit(1, sess, row0 + off, cnt, pos + off, s, err, taps_override, !last_slice || async_commit))
+                return false;
         }
         return true;
     }
     { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
     Lane& ln = lane_[lane];
-    if (lane == 1) s = own_;
+    if (lane == 1) {
+        s = own_;
+    } else {
+        if (!wait_prompt_commit(s, err)) return false;
+        if (s != early_ && !wait_early_commit(s, err)) return false;
+    }
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
-    // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
-    // committed between two syncs are far fewer than the ring holds
+    // the staging is a ring: sync before wrapping h_pos so asynchronous slices or early commits never clobber in-flight positions
     const int srows = ln.scratch_rows > 0 ? ln.scratch_rows : ln.rows;
-    if (ln.at + n > (int64_t) kStages * srows) ln.at = 0;
+    if (ln.at + n > (int64_t) kStages * srows) {
+        if (lane == 1) {
+            if (cudaStreamSynchronize(own_) != cudaSuccess) {
+                err = "dflash2: draining lane-1 staging ring failed";
+                return false;
+            }
+            prompt_done_pending_ = false;
+        } else {
+            if (early_pending_ && early_done_ != nullptr) {
+                const cudaError_t eq = cudaEventQuery(early_done_);
+                if (eq == cudaErrorNotReady) {
+                    if (cudaEventSynchronize(early_done_) != cudaSuccess) {
+                        err = "dflash2: waiting on prior early commit failed";
+                        return false;
+                    }
+                    early_pending_ = false;
+                } else if (eq == cudaSuccess) {
+                    early_pending_ = false;
+                } else {
+                    err = "dflash2: querying prior early commit event failed";
+                    return false;
+                }
+            }
+            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                err = "dflash2: waiting on prior lane-0 staging failed";
+                return false;
+            }
+        }
+        ln.at = 0;
+    }
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
@@ -170,18 +343,49 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         }
     }
     pdl.reset();
-    if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
+    if (lane == 1) {
+        if (async_commit && prompt_done_ev_ != nullptr) {
+            if (cudaEventRecord(prompt_done_ev_, s) != cudaSuccess) {
+                err = "dflash2: recording async prompt commit event failed";
+                return false;
+            }
+            prompt_done_pending_ = true;
+        } else {
+            if (cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
+            prompt_done_pending_ = false;
+        }
+    }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     return true;
 }
 
 bool Dflash2Drafter::commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    (void) s;
+    if (early_ == nullptr || early_done_ == nullptr) { err = "dflash2: early commit stream unavailable"; return false; }
     if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) { err = "dflash2: an early commit could not wait"; return false; }
     if (!commit(0, sess, 0, n, pos, early_, err)) return false;
-    if (cudaEventRecord(early_done_, early_) != cudaSuccess || cudaStreamWaitEvent(s, early_done_, 0) != cudaSuccess) {
-        err = "dflash2: an early commit could not be joined";
+    if (cudaEventRecord(early_done_, early_) != cudaSuccess) {
+        err = "dflash2: an early commit could not record completion";
         return false;
     }
+    early_pending_ = true;
+    return true;
+}
+
+bool Dflash2Drafter::commit_window_after(cudaEvent_t after, const int* sess, const int* row0, const int* n,
+                                         const int64_t* pos, int count, cudaStream_t s, std::string& err) {
+    (void) s;
+    if (early_ == nullptr || early_done_ == nullptr) { err = "dflash2: early batch commit stream unavailable"; return false; }
+    if (cudaStreamWaitEvent(early_, after, 0) != cudaSuccess) {
+        err = "dflash2: an early batch commit could not wait on taps";
+        return false;
+    }
+    if (!commit_window(sess, row0, n, pos, count, early_, err)) return false;
+    if (cudaEventRecord(early_done_, early_) != cudaSuccess) {
+        err = "dflash2: an early batch commit could not record completion";
+        return false;
+    }
+    early_pending_ = true;
     return true;
 }
 
@@ -211,9 +415,26 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         for (int i = 0; i < count; ++i)
             if (n[i] > 0) from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
     }
+    if (!wait_prompt_commit(s, err)) return false;
+    if (s != early_ && !wait_early_commit(s, err)) return false;
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     if (ln.at + T > (int64_t) kStages * ln.rows) {
+        if (early_pending_ && early_done_ != nullptr) {
+            const cudaError_t eq = cudaEventQuery(early_done_);
+            if (eq == cudaErrorNotReady) {
+                if (cudaEventSynchronize(early_done_) != cudaSuccess) {
+                    err = "dflash2: waiting on prior early commit failed";
+                    return false;
+                }
+                early_pending_ = false;
+            } else if (eq == cudaSuccess) {
+                early_pending_ = false;
+            } else {
+                err = "dflash2: querying prior early commit event failed";
+                return false;
+            }
+        }
         if (lane0_ev_recorded_ && lane0_ev_ != nullptr) {
             const cudaError_t q = cudaEventQuery(lane0_ev_);
             if (q == cudaErrorNotReady) {

@@ -213,6 +213,9 @@ private:
     // the drafter's side: the draft-length rule, the share of drafts accepted and the windows since it last drafted (who
     // takes a draft chain when not every slot can), the drafts it made and their probabilities
     basalt::core::DraftCumAdapt cum_{e_.draft_table()};
+    basalt::core::DraftCumAdapt mtp_cum_{basalt::core::DraftCumTable::Mtp};
+    DrafterKind last_drafter_ = DrafterKind::Block;
+    DrafterKind next_drafter_ = DrafterKind::Block;
     double acc_ = 0.6;
     int64_t since_draft_ = 0;
     int32_t dr_[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -235,6 +238,10 @@ private:
         drawn_bank_ = 0;
     }
     bool solo_now() const { return e_.solo() || solo_win_; }
+    basalt::model::Result decode_kept_auto_taps(basalt::model::ModelSession* const* sessions, int n, int kc,
+                                                bool batch_early_df, std::string& err);
+    basalt::model::Result draft_batch_auto(Session* const* ss, const int* ord, const int32_t* anchors, const int64_t* pos,
+                                           const int* want, int count, int nfull, int dc, Clock::time_point d0);
     /// Every expert of every layer has a slot on the main card, which plans each window's experts on the device: the
     /// batch rounds can draft their slots in one pass.
     bool experts_all_resident() const;

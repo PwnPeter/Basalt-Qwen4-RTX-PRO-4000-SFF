@@ -196,7 +196,7 @@ private:
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
     void fit();
-    static constexpr int64_t kMinWindows = 24;
+    static constexpr int64_t kMinWindows = 16;
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;

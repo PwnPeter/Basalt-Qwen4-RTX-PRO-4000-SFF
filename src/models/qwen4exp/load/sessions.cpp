@@ -9,6 +9,7 @@
 #include "context.hpp"
 #include "elastic_plan.hpp"
 #include "split_budget.hpp"
+#include "window_rows.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
@@ -706,7 +707,47 @@ int sessions(Context& context) {
         uint64_t mtp_load_u = 0;
         std::string perr;
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
+        const bool have_plan =
+            basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr);
+        // When --drafter auto co-loads MTP beside DFlash-2, verify remaining VRAM keeps >= 85% of single-drafter
+        // expert-cache headroom; on tight GPUs degrade cleanly to DFlash-2 alone.
+        if (o.drafter_auto && !o.dflash2.empty() && o.spec >= 2) {
+            basalt::core::Dflash2Config df_cfg;
+            std::string df_err;
+            uint64_t df_need = srcs.dflash2.bytes;
+            if (basalt::core::Dflash2Config::from_meta(model_file.meta(), mtp_base_g, srcs.dflash2.bytes, df_cfg, df_err)) {
+                const int df_tap_rows = std::max(
+                    basalt::models::qwen4exp::window_rows(o),
+                    dflash2_solo_series_cap(o.serve, o.gpus.mode == basalt::program::GpuMode::One, o.batch, o.spec,
+                                            mtp_base_g.n_expert_used, o.suffix_draft > 0,
+                                            !o.kv_disk.empty() || o.kv_resident > 0));
+                df_need = basalt::core::Dflash2Drafter::plan_bytes(df_cfg, mtp_base_g, std::max(o.batch, 1),
+                                                                   df_tap_rows, srcs.dflash2.bytes, 0);
+            }
+            const uint64_t mtp_need =
+                (have_plan ? mtp_load_u : 0) +
+                basalt::core::MtpDrafter::working_bytes(draft_geometry, g.n_expert_used, o.max_context, o.spec,
+                                                        o.mtp_window, std::max(o.batch, 0)) +
+                (kv_floor == 0
+                     ? basalt::core::MtpDrafter::stores_bytes(draft_geometry, o.max_context, o.max_context,
+                                                              std::max(o.batch, 0), o.spec, o.mtp_window)
+                     : 0);
+            const uint64_t reserve_b = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) {
+                const uint64_t after_df = free_b > reserve_b + df_need ? (uint64_t) free_b - reserve_b - df_need : 0;
+                const uint64_t after_dual = after_df > mtp_need ? after_df - mtp_need : 0;
+                if (after_df == 0 || after_dual < (512ull << 20) || after_dual * 100 < after_df * 85) {
+                    basalt::log::info("basalt generate",
+                                      "drafter auto: skipping co-resident MTP (needs %lld MiB; would leave %lld/%lld MiB "
+                                      "expert headroom < 85%%); using dflash2",
+                                      (long long) (mtp_need >> 20), (long long) (after_dual >> 20),
+                                      (long long) (after_df >> 20));
+                    o.mtp.clear();
+                    o.drafter_auto = false;
+                }
+            }
+        }
+        if (!o.mtp.empty() && have_plan &&
             mtp_load_u > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
             (uint64_t) free_b < mtp_load_u)
             basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
@@ -738,8 +779,12 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
+        const int df_tap_rows = std::max(
+            basalt::models::qwen4exp::window_rows(o),
+            dflash2_solo_series_cap(o.serve, o.gpus.mode == basalt::program::GpuMode::One, o.batch, o.spec,
+                                    df_g.n_expert_used, o.suffix_draft > 0, !o.kv_disk.empty() || o.kv_resident > 0));
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+                          df_tap_rows, err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

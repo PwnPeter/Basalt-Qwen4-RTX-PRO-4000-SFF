@@ -13,11 +13,16 @@ namespace basalt::core {
 
 namespace {
 
-constexpr size_t kMinBytes = CheckpointPool::kMinBytes, kMaxBlocks = CheckpointPool::kMaxBlocks, kAlign = CheckpointPool::kAlign;
+constexpr size_t kAlign = CheckpointPool::kAlign;
 
 struct Block {
     void* ptr;
     size_t bytes;
+};
+struct LazyBudget {
+    size_t bytes = 0;
+    size_t remaining = 0;
+    const HostPin* pin = nullptr;
 };
 struct Pool {
     std::mutex mu;
@@ -27,6 +32,7 @@ struct Pool {
     size_t locked_total = 0;
     std::map<void*, size_t> reserved;   // the blocks reserved for checkpoints: always kept, never freed
     std::map<void*, size_t> out;        // pieces handed out, by their bytes, where those differ from what was asked
+    std::vector<LazyBudget> lazy;       // reserved blocks materialized and page-locked on demand in take()
 };
 
 void reserve_block_slots(Pool& p, size_t extra) {
@@ -66,7 +72,7 @@ Pool& pool() {
 
 void* CheckpointPool::take(size_t bytes) {
     Pool& p = pool();
-    std::lock_guard<std::mutex> lk(p.mu);
+    std::unique_lock<std::mutex> lk(p.mu);
     size_t at = p.blocks.size();   // a locked block of this size first, else any
     for (size_t i = 0; i < p.blocks.size(); ++i) {
         if (p.blocks[i].bytes != bytes) continue;
@@ -104,6 +110,55 @@ void* CheckpointPool::take(size_t bytes) {
         if (in(p.reserved, r)) ++p.reserved_in_use;
         p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) at);
         return r;
+    }
+    // Materialize one lazily-reserved block on demand if a budget slot fits `bytes`.
+    size_t lazy_bytes = 0;
+    const HostPin* lazy_pin = nullptr;
+    size_t lazy_idx = p.lazy.size();
+    for (size_t i = 0; i < p.lazy.size(); ++i) {
+        if (p.lazy[i].remaining == 0 || p.lazy[i].bytes < bytes) continue;
+        if (lazy_idx == p.lazy.size() || p.lazy[i].bytes < p.lazy[lazy_idx].bytes) lazy_idx = i;
+    }
+    if (lazy_idx < p.lazy.size()) {
+        lazy_bytes = p.lazy[lazy_idx].bytes;
+        lazy_pin = p.lazy[lazy_idx].pin;
+        --p.lazy[lazy_idx].remaining;
+    }
+    if (lazy_bytes >= bytes) {
+        // Allocate and page-lock off the pool lock so concurrent give() calls do not stall on driver pinning.
+        lk.unlock();
+        void* b = ::operator new(lazy_bytes, std::align_val_t(kAlign), std::nothrow);
+        if (b == nullptr) {
+            std::lock_guard<std::mutex> relk(p.mu);
+            p.lazy.push_back({lazy_bytes, 1, lazy_pin});
+            return ::operator new(bytes, std::align_val_t(kAlign));
+        }
+        const bool is_locked = lazy_pin != nullptr && lazy_pin->pin(b, lazy_bytes);
+        try {
+            std::lock_guard<std::mutex> relk(p.mu);
+            const size_t take_bytes = (bytes + kAlign - 1) / kAlign * kAlign;
+            const bool split = lazy_bytes >= take_bytes && lazy_bytes - take_bytes >= kMinBytes;
+            reserve_block_slots(p, split ? 2 : 1);
+            p.reserved.emplace(b, lazy_bytes);
+            if (is_locked) {
+                p.locked.emplace(b, std::make_pair(lazy_pin, lazy_bytes));
+                p.locked_total += lazy_bytes;
+            }
+            if (split) {
+                p.out[b] = take_bytes;
+                p.blocks.push_back({static_cast<uint8_t*>(b) + take_bytes, lazy_bytes - take_bytes});
+            } else if (lazy_bytes != bytes) {
+                p.out[b] = lazy_bytes;
+            }
+            ++p.reserved_in_use;
+            return b;
+        } catch (const std::bad_alloc&) {
+            if (is_locked) lazy_pin->unpin(b);
+            ::operator delete(b, std::align_val_t(kAlign));
+            std::lock_guard<std::mutex> relk(p.mu);
+            p.lazy.push_back({lazy_bytes, 1, lazy_pin});
+            throw;
+        }
     }
     return ::operator new(bytes, std::align_val_t(kAlign));
 }
@@ -199,11 +254,32 @@ size_t CheckpointPool::release_pooled() {
     return n;
 }
 
+bool CheckpointPool::reserve_lazy(size_t bytes, size_t eager_count, size_t total_count, const HostPin* pin) {
+    if (bytes < kMinBytes || total_count == 0) return true;
+    const size_t eager = std::min(eager_count, total_count);
+    if (eager > 0 && !reserve(bytes, eager, pin)) return false;
+    const size_t lazy_count = total_count - eager;
+    if (lazy_count > 0) {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        p.lazy.push_back({bytes, lazy_count, pin});
+    }
+    return true;
+}
+
 size_t CheckpointPool::reserved_bytes() {
     Pool& p = pool();
     std::lock_guard<std::mutex> lk(p.mu);
     size_t n = 0;
     for (const auto& r : p.reserved) n += r.second;
+    return n;
+}
+
+size_t CheckpointPool::lazy_budget_bytes() {
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lk(p.mu);
+    size_t n = 0;
+    for (const auto& b : p.lazy) n += b.bytes * b.remaining;
     return n;
 }
 

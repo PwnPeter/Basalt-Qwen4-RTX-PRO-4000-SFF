@@ -13,6 +13,8 @@ namespace basalt::models::qwen4exp::serve {
 
 inline constexpr float kPeerHeldWeight = 0.35f;   // what an expert a peer holds is worth to the main card, against one nothing holds
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
+inline constexpr float kFileMissWeight = 2.5f;   // latency multiplier for SSD/file-tier misses vs RAM-resident CPU misses
+inline constexpr float kSsdMissWeight = kFileMissWeight;
 
 struct Swap { float gain; int32_t layer, in, out, lout; };
 
@@ -21,9 +23,20 @@ struct SwapRankInput {
     std::span<const float> usage;
     std::span<const int32_t> res, profile, peer;
     std::span<const uint8_t> protected_experts;
+    std::span<const uint8_t> on_file = {};
+    std::span<const float> sticky_bonus = {};
 
     bool on_peer(size_t i) const { return !peer.empty() && peer[i] >= 0; }
     bool reserved(size_t i) const { return !protected_experts.empty() && protected_experts[i]; }
+    bool is_file(size_t i) const { return !on_file.empty() && on_file[i] != 0; }
+    bool is_ssd(size_t i) const { return is_file(i); }
+    float victim_usage(size_t i) const {
+        return usage[i] + (i < sticky_bonus.size() ? sticky_bonus[i] : 0.0f);
+    }
+    float miss_usage(size_t i) const {
+        const float u = usage[i];
+        return (!on_peer(i) && is_file(i)) ? u * kFileMissWeight : u;
+    }
 };
 
 // A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
@@ -37,19 +50,22 @@ public:
         profile_.assign(input.profile.begin(), input.profile.end());
         peer_.assign(input.peer.begin(), input.peer.end());
         protected_.assign(input.protected_experts.begin(), input.protected_experts.end());
+        file_.assign(input.on_file.begin(), input.on_file.end());
+        sticky_.assign(input.sticky_bonus.begin(), input.sticky_bonus.end());
     }
 
     bool matches(const SwapRankInput& input) const {
         return layers_ == input.layers && experts_ == input.experts && same(usage_, input.usage) &&
                same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
-               same(protected_, input.protected_experts);
+               same(protected_, input.protected_experts) && same(file_, input.on_file) &&
+               same(sticky_, input.sticky_bonus);
     }
 
 private:
     int64_t layers_ = -1, experts_ = -1;
-    std::vector<float> usage_;
+    std::vector<float> usage_, sticky_;
     std::vector<int32_t> res_, profile_, peer_;
-    std::vector<uint8_t> protected_;
+    std::vector<uint8_t> protected_, file_;
 
     template <class T>
     static bool same(const std::vector<T>& a, std::span<const T> b) {
@@ -77,10 +93,15 @@ public:
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
                 const float u = input.usage[i];
-                if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
-                else if (u >= 1.5f)
-                    cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
-                else if (u >= once_bar && !input.on_peer(i)) once_.push_back({u, input.profile[i], l, e});
+                if (input.res[i] >= 0) {
+                    vict_.push_back({input.victim_usage(i), input.profile[i], l, e});
+                } else {
+                    const float eff = input.miss_usage(i);
+                    if (eff >= 1.5f)
+                        cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : eff, input.profile[i], l, e});
+                    else if (eff >= once_bar && !input.on_peer(i))
+                        once_.push_back({eff, input.profile[i], l, e});
+                }
             }
         }
 
@@ -136,8 +157,12 @@ public:
                 const size_t i = off + e;
                 if (input.reserved(i)) continue;
                 const float u = input.usage[i];
-                if (input.res[i] >= 0) layer_vict_.emplace_back(u, e);
-                else if (u >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : u, e);
+                if (input.res[i] >= 0) {
+                    layer_vict_.emplace_back(input.victim_usage(i), e);
+                } else {
+                    const float eff = input.miss_usage(i);
+                    if (eff >= 2.0f) layer_cand_.emplace_back(input.on_peer(i) ? u - margin : eff, e);
+                }
             }
             if (layer_cand_.empty() || layer_vict_.empty()) continue;
             // Keep the full sort ranges and comparators: ties in the per-layer path use their sort order.

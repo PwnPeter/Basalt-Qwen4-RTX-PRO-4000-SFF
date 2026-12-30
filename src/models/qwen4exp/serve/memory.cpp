@@ -122,6 +122,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
     if (!finish_loan_return(true, e) || !vis_loan_return(e)) return false;
+    if (df_on && !dflash2.sync_prompt_commit(e)) return false;
+    release_kept_own();
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;

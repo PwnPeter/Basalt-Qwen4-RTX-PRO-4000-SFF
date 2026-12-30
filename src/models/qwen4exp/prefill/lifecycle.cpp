@@ -53,6 +53,8 @@ void Prefill::release() {
         if (impl_->ple_go) { cudaEventDestroy(impl_->ple_go); impl_->ple_go = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
         impl_->ple_emb_host[b] = nullptr;
+        impl_->ple_pageable[b].clear();
+        impl_->ple_emb_host_cap[b] = 0;
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
     if (impl_->history_copy) { cudaStreamDestroy(impl_->history_copy); impl_->history_copy = nullptr; }
@@ -71,6 +73,12 @@ void Prefill::release() {
     impl_->guess_ids = nullptr;
     impl_->guess_w = nullptr;
     impl_->cs = nullptr;
+    impl_->first_layer_checked = false;
+    impl_->ahead_stager.reset();
+    impl_->ahead_l2_layer = -1;
+    impl_->ahead_l2_job.clear();
+    impl_->ahead_pre_layer = -1;
+    impl_->ahead_pre_job.clear();
 }
 
 void Prefill::set_session(core::SessionState& ss) {
@@ -157,18 +165,19 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
-    // the PLE rows' host buffers, for a stage that runs layer 1
+    // the PLE rows' events, for a stage that runs layer 1 (host buffers allocate lazily in ple_gather to actual chunk size)
     for (int b = 0; stage_lb_ <= 1 && 1 < stage_le_ && b < 2; ++b) {
-        if (!m.ple_emb_host[b] &&
-            core::host_alloc((void**) &m.ple_emb_host[b], (size_t) T * N * 4, cudaHostAllocDefault) != cudaSuccess) {
-            cudaGetLastError();
-            m.ple_pageable[b].resize(T * N);          // pageable: the upload is staged before it returns
-            m.ple_emb_host[b] = m.ple_pageable[b].data();
-        }
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
-        m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
+    }
+    if (m.link_gbps <= 0.0 || m.card_bw_gbps <= 0.0) {
+        const core::DeviceRates rates = core::device_rates(m.device);
+        if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
+            constexpr double kCopyShare = 0.9;
+            m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
+        }
+        if (m.card_bw_gbps <= 0.0 && rates.mem_bytes > 0.0) m.card_bw_gbps = rates.mem_bytes / 1e9;
     }
     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan
         const int64_t rows = std::min<int64_t>(chunk, stream_all_min() - 1) * K;

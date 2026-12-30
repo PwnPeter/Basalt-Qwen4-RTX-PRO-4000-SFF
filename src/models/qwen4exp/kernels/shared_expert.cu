@@ -86,14 +86,40 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
 }  // namespace
 
 namespace {
-__global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
-    pdl_launch_dependents();
+__device__ __forceinline__ float sh_ldca_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ float4 sh_ldca_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+__global__ void __launch_bounds__(THREADS) sigmoid_scale_rows_f4_kernel(float4* __restrict__ out,
+                                                                        const float* __restrict__ g, int n4) {
     pdl_wait();
+    pdl_launch_dependents();
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        const float gt = __fdividef(1.0f, 1.0f + __expf(-sh_ldca_f32(g + t)));
+        float4* dst = out + (size_t) t * n4 + i;
+        float4 v = sh_ldca_f4(dst);
+        v.x *= gt; v.y *= gt; v.z *= gt; v.w *= gt;
+        *dst = v;
+    }
+}
+__global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float gt = __fdividef(1.0f, 1.0f + __expf(-g[t]));
-        out[(size_t) t * n + i] *= gt;
+        const float gt = __fdividef(1.0f, 1.0f + __expf(-sh_ldca_f32(g + t)));
+        float* dst = out + (size_t) t * n + i;
+        *dst = sh_ldca_f32(dst) * gt;
     }
 }
 
@@ -175,12 +201,16 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
-        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
-                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
     } else {
         if (gate_inp_bf16 != nullptr) bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
-        sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), 1u), THREADS, 0, cs>>>(
-            out, g, (int) n_embd);
+    }
+    if ((n_embd & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        const int n4 = (int) (n_embd >> 2);
+        launch_pdl(sigmoid_scale_rows_f4_kernel, dim3((unsigned) ((n4 + THREADS - 1) / THREADS), (unsigned) n_tok),
+                   dim3(THREADS), 0, cs, reinterpret_cast<float4*>(out), g, n4);
+    } else {
+        launch_pdl(sigmoid_scale_rows_kernel, dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok),
+                   dim3(THREADS), 0, cs, out, g, (int) n_embd);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi: %s", cudaGetErrorString(e));

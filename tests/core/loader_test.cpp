@@ -818,8 +818,12 @@ void page_cache_policy() {
     check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
     check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
     const uint64_t prev_reserve = basalt::platform::ram_reserve();
-    basalt::platform::set_ram_reserve(~uint64_t{0} >> 1);
+    basalt::platform::set_ram_reserve(1 * GiB);
     uint64_t avail_out = 1;
+    check(!should_keep_page_cache(2 * GiB, 0, &avail_out),
+          "should_keep_page_cache disables OS page-cache retention whenever ram_reserve > 0");
+    basalt::platform::set_ram_reserve(~uint64_t{0} >> 1);
+    avail_out = 1;
     check(!should_keep_page_cache(2 * GiB, 0, &avail_out) && avail_out == 0,
           "should_keep_page_cache honors ram_reserve headroom");
     basalt::platform::set_ram_reserve(prev_reserve);

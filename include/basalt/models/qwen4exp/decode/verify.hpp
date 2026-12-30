@@ -360,12 +360,13 @@ public:
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
     void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
-    /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
-    /// start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
-    /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
-    /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
+    /// A window's graph records this once its final tap is written (a one-card chain of one stage), else null: the
+    /// block drafter's commit of the window's rows may start there, beside the tail layers and head.
+    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !df_layers_.empty() ? df_taps_ev_ : nullptr; }
+    bool tail_active() const { return tail_on(); }
+    /// `f` runs on the calling thread of the next `run` / `run_slot_segs_one` once the graph has reached the layer
+    /// that records `df_taps_event` (after `ar_handoff` on zero-doorbell graphs, or after ring `tap_fire_k` on
+    /// doorbell graphs).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
@@ -450,6 +451,13 @@ private:
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
     /// one, -1 = an error.
     int serve_poll(PoolMultiFn pool, void* user, std::string& err);
+    int64_t df_taps_fire_layer(int T) const {
+        if (df_layers_.empty() || g_ == nullptr) return le_ > lb_ ? le_ - 1 : lb_;
+        int max_tap = df_layers_[0];
+        for (int dl : df_layers_) if (dl > max_tap) max_tap = dl;
+        if (T <= 16 && max_tap + 1 < le_) return (int64_t) max_tap + 1;
+        return le_ > lb_ ? le_ - 1 : lb_;
+    }
     struct WindowFlight {
         int T = 0;
         int64_t pos0 = 0;
@@ -459,6 +467,8 @@ private:
         bool waiting = false;               ///< the wait for ring k has started
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
+        std::function<void()> taps_hook;
+        int64_t tap_fire_k = -1;
     } fl_;
     uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;

@@ -492,7 +492,8 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
 }
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
-    if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
+    if (base_ == nullptr || !basalt::platform::read_ahead_enabled() ||
+        basalt::platform::ram_reserve() > basalt::platform::kDefaultRamReserveBytes) return false;
     if (pairs == nullptr || n <= 0) return true;
     struct Range {
         const uint8_t* addr;
@@ -674,7 +675,8 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled() ||
+        basalt::platform::ram_reserve() > basalt::platform::kDefaultRamReserveBytes) return;
     std::lock_guard<std::mutex> wg(advise_mu_);
     if (base_ == nullptr) return;
     if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));

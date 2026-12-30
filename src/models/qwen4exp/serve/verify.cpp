@@ -210,9 +210,12 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
+    // Borrow wider rows for repeating-series verification (multi-slot MTP, or single-card DFlash-2 / DMTP).
+    // Ordinary windows and drafter buffers remain at --spec.
     using basalt::program::GpuMode;
-    if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&
+    const bool mtp_series = o.batch > 1 && mtp_on && !dm_on && !df_on;
+    const bool block_series = (df_on || dm_on) && o.gpus.mode == GpuMode::One;
+    if (o.serve && (mtp_series || block_series) && o.suffix_draft > 0 &&
         o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
@@ -405,8 +408,8 @@ int Engine::capture_windows() {
     // rows above the chain's window to the lookup
     S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : S, std::min(S, basalt::core::kMtpChainMax));
     if (mtp_on && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
-    if (dm_on) {   // one MTP draft per round, its pre-head hidden captured for the block: in the graphs before prewarm
-        mtp.set_max_drafts(1);
+    if (dm_on) {   // one MTP draft per round for DMTP (keep full chain depth under --drafter auto), capturing h_mtp
+        if (!auto_drafter) mtp.set_max_drafts(1);
         mtp.set_capture_hidden(true);
     }
     if (mtp_on && !mtp.prewarm(err)) {

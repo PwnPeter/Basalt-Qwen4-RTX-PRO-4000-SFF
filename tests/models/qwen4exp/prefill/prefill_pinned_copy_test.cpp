@@ -54,33 +54,38 @@ int main() {
     const StreamEntry peer{layer, 0, nullptr, -1, &blob};
     int failures = 0;
     using basalt::prefill::detail::StageRing;
-    if (StageRing::buffers(0) || StageRing::buffers(5) != 5 || StageRing::buffers(10000) != 32) ++failures;
+    if (StageRing::buffers(0) || StageRing::buffers(5) != 5 || StageRing::buffers(10000) != StageRing::kMemDepth ||
+        StageRing::buffers(10000, StageRing::kFileDepth) != StageRing::kFileDepth)
+        ++failures;
     StageRing ring;
-    for (int round = 0; round < 3; ++round) {
-        ring.reset();
-        constexpr int jobs = 18 * StageRing::depth + 7;
-        int payload[StageRing::depth]{};
-        std::atomic<int> next{0};
-        std::vector<std::thread> readers;
-        for (int t = 0; t < 16; ++t)
-            readers.emplace_back([&] {
-                for (;;) {
-                    const int j = next.fetch_add(1);
-                    if (j >= jobs || !ring.acquire(j)) break;
-                    if ((j % 7) == 0) std::this_thread::yield();
-                    payload[j % StageRing::depth] = 1000 + j;
-                    ring.publish(j);
-                }
-            });
-        const int stop = round == 1 ? 17 : jobs;
-        for (int j = 0; j < stop; ++j) {
-            if (!ring.ready(j) || payload[j % StageRing::depth] != 1000 + j) ++failures;
-            ring.issued(j);
+    for (int active_depth : {StageRing::kMemDepth, StageRing::kFileDepth}) {
+        for (int round = 0; round < 3; ++round) {
+            ring.reset(active_depth);
+            if (ring.active_depth() != active_depth) ++failures;
+            const int jobs = 12 * active_depth + 7;
+            int payload[StageRing::depth]{};
+            std::atomic<int> next{0};
+            std::vector<std::thread> readers;
+            for (int t = 0; t < 16; ++t)
+                readers.emplace_back([&] {
+                    for (;;) {
+                        const int j = next.fetch_add(1);
+                        if (j >= jobs || !ring.acquire(j)) break;
+                        if ((j % 7) == 0) std::this_thread::yield();
+                        payload[j % active_depth] = 1000 + j;
+                        ring.publish(j);
+                    }
+                });
+            const int stop = round == 1 ? 17 : jobs;
+            for (int j = 0; j < stop; ++j) {
+                if (!ring.ready(j) || payload[j % active_depth] != 1000 + j) ++failures;
+                ring.issued(j);
+            }
+            ring.cancel();
+            for (auto& reader : readers) reader.join();
+            ring.publish(0);   // a late callback cannot undo cancellation
+            if (ring.acquire(active_depth) || ring.ready(0)) ++failures;
         }
-        ring.cancel();
-        for (auto& reader : readers) reader.join();
-        ring.publish(0);   // a late callback cannot undo cancellation
-        if (ring.acquire(StageRing::depth) || ring.ready(0)) ++failures;
     }
     using basalt::prefill::detail::needs_route_guess;
     int32_t slots[] = {-1, 3, 0, 2, 1, -1};

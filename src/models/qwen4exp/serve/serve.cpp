@@ -50,6 +50,33 @@ int Engine::init_slots() {
     for (Chain& c : chains_) c.commit_open = false;
     // the real MTP drafts in the batch windows (a draft K/V per slot)
     batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on) && o.batch > 0;
+    const DrafterCaps caps{df_on, dm_on, mtp_on};
+    conc_arbiter_.reset();
+    conc_arbiter_.configure(caps);
+    think_tags_ = ThinkTagConfig{};
+    if (auto_drafter) {
+        std::vector<uint8_t> vj;
+        std::string verr;
+        if (basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, verr)) {
+            (void) parse_think_tags_from_vocab_json(std::string_view((const char*) vj.data(), vj.size()), n_vocab, think_tags_);
+        }
+    }
+    slot_arbiters_.assign((size_t) std::max(o.batch, 1), SlotArbiter{});
+    for (SlotArbiter& a : slot_arbiters_) {
+        a.configure_think(think_tags_);
+        a.configure_caps(caps);
+    }
+    solo_mtp_cum_ = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp);
+    solo_last_drafter_ = solo_next_drafter_ = (df_on || dm_on) ? DrafterKind::Block : DrafterKind::Mtp;
+    solo_win_t0_ = solo_round_t0_ = batch_round_t0_ = Clock::time_point{};
+    if (auto_drafter) {
+        basalt::log::info("basalt serve",
+                          "drafter auto: Arbiter v2 %s <-> MTP active (mtp_window=%lld, think_open=%d/%d, "
+                          "think_close=%d/%d, 4-round prose, struct series lock, 3-way 2x75K routing)",
+                          dm_on ? "DMTP" : "DFlash-2", (long long) o.mtp_window,
+                          think_tags_.open_id, think_tags_.alt_open_id,
+                          think_tags_.close_id, think_tags_.alt_close_id);
+    }
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;

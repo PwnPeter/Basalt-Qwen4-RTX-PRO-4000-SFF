@@ -465,23 +465,34 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
-    k.dflash2 = !k.srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
+    const bool want_auto = o.drafter.empty() || o.drafter == "auto";
+    k.dflash2 = !k.srcs.dflash2.empty() && (want_auto || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
     if (k.dflash2) {
         if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        if (o.gpus.mode != program::GpuMode::Tensor)
-            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        if (o.gpus.mode != program::GpuMode::Tensor) {
+            const int df_tap_rows = std::max(
+                window_rows(o),
+                generate::dflash2_solo_series_cap(o.serve, o.gpus.mode == program::GpuMode::One, o.batch, o.plan_spec,
+                                                  g.n_expert_used, o.suffix_draft > 0,
+                                                  !o.kv_disk.empty() || o.kv_resident > 0));
+            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, df_tap_rows, k.srcs.dflash2.bytes, head);
+        }
     }
-    k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
+    const bool pack_has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty();
+    const bool auto_dual = want_auto && o.serve && k.dflash2 && pack_has_mtp && !split &&
+                           o.gpus.mode != program::GpuMode::Tensor;
+    k.has_mtp = pack_has_mtp && (!k.dflash2 || auto_dual);
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
     if (o.gpus.mode == program::GpuMode::Tensor && !core::hc_fp8_read(k.mf, err)) return refuse(err);
     const bool mtp_on = k.has_mtp && o.plan_spec >= 2;
     if (mtp_on && !split && !core::MtpDrafter::plan_bytes(core::MtpFiles::from(k.srcs), k.draft, k.mtp_layer, err)) return refuse(err);
+    k.draft_bind = 0;
     if (o.serve && k.dflash2 && o.gpus.mode != program::GpuMode::Tensor)
-        k.draft_bind = core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
-    else if (mtp_on)
-        k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
+        k.draft_bind += core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
+    if (mtp_on)
+        k.draft_bind += core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
     if (o.gpus.mode == program::GpuMode::Tensor) {
         const auto* head_i8 = meta.get("head_i8");
         if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
@@ -660,16 +671,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the MTP drafter where the block drafter does not run (run_engine): its K/V on CUDA0 counts toward the KV floor
     const core::ModelGeometry* draft_ptr = k.has_mtp ? &k.draft : nullptr;
     const bool mtp_on = draft_ptr != nullptr && spec >= 2;
+    const int64_t plan_mtp_window = (dflash2 && mtp_on && !o.mtp_window_given) ? 4096 : o.mtp_window;
     const core::ModelGeometry* active_draft = mtp_on ? draft_ptr : nullptr;
     const int64_t kv_floor_elastic = generate::elastic_kv_floor_cells(o, want, split);
     if (mtp_on && !split) {   // the draft layer, loaded before the cache (sessions): its weights, then its K/V and buffers
         c.weights += k.mtp_layer;
-        c.workspace += generate::mtp_working_bytes(k.draft, g.n_expert_used, want, spec, o.mtp_window,
+        c.workspace += generate::mtp_working_bytes(k.draft, g.n_expert_used, want, spec, plan_mtp_window,
                                                    std::max(o.batch, 0), kv_floor_elastic);
         // a draft K/V store per batch slot and the main sequence's, mapped whole at load unless the elastic KV backs them
         // with the slots' cells
         if (kv_floor_elastic == 0)
-            c.workspace += core::MtpDrafter::stores_bytes(k.draft, want, want, std::max(o.batch, 0), spec, o.mtp_window);
+            c.workspace += core::MtpDrafter::stores_bytes(k.draft, want, want, std::max(o.batch, 0), spec, plan_mtp_window);
     }
 
     // Without a layer split the solo session doubles as slot 0.
@@ -678,7 +690,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // Streamed target K/V and the MTP ring's backing are page-locked in RAM. What one card's start has
     // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
     // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
-    if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
+    if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, plan_mtp_window, std::max(o.batch, 0));
     if (!split) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
         // The kv-disk tier's shared backing store is one allocation per start when streaming is active
@@ -724,8 +736,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
     const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
     const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&
-                         (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-    la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows, mtp_on && !dmtp_on, o.vision, spec);
+                         (o.drafter == "dmtp" || ((o.drafter.empty() || o.drafter == "auto") && whole_stack));
+    la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows, mtp_on && !dmtp_on && !dflash2, o.vision, spec);
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;
@@ -734,8 +746,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
-    const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
-                                                (int64_t) experts_bytes, window_b);
+    int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
+                                               (int64_t) experts_bytes, window_b);
+    auto_rows = generate::solo_series_window_rows(
+        o.serve, !split && o.gpus.mode == program::GpuMode::One, o.batch, spec, g.n_expert_used, dflash2 || dmtp_on,
+        o.suffix_draft > 0, !o.kv_disk.empty() || o.kv_resident > 0, sizing_free - fixed, auto_rows, window_b);
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;

@@ -55,6 +55,9 @@ Session::~Session() {
 
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
+    mtp_cum_ = basalt::core::DraftCumAdapt(basalt::core::DraftCumTable::Mtp);
+    last_drafter_ = next_drafter_ = (e_.df_on || e_.dm_on) ? DrafterKind::Block : DrafterKind::Mtp;
+    if (e_.auto_drafter) e_.slot_arbiter(b_).reset();
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -118,12 +121,12 @@ int Session::max_window() const {
 }
 
 bool Session::skip_draft_for_series(int rows) const {
-    return rows > max_window() && rows == max_lookup_window();
+    return rows > max_window() && (rows == max_lookup_window() || rows == e_.ver.series_rows());
 }
 
 int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
-    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    if (e_.solo()) return e_.mtp_on || e_.df_on || e_.dm_on ? e_.S : 1;
     return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
 }
 
@@ -136,10 +139,13 @@ int Session::solo_series_rows(const SeriesHistory& h) const {
     if (e_.batch_adapt && e_.o.adapt_every > 0) {
         // Count only earlier requests for a peer. Widening partway through the initial tier
         // placement leaves fewer ranking rounds for the next request. A single card instead
-        // learns each request's own working set over its consecutive solo windows.
+        // learns each request's own working set over its consecutive solo windows; with DFlash-2,
+        // once >= 64 rounds have run and the adaptive tier is no longer saturated on misses, the
+        // request's hot working set is already resident and repeating series can widen immediately.
         const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
         const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
-        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
+        const bool converged = !peer && (e_.df_on || e_.dm_on) && rounds >= 64 && !e_.xq_saturated;
+        if (!converged && !series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
     }
     return e_.ver.series_rows();
 }
@@ -303,13 +309,34 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
     ch.unkept = false;
     if (n != ch.segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
     int nk[basalt::kernels::kVerifyMaxT] = {};
+    const Clock::time_point now = Clock::now();
+    const double batch_round_ms =
+        rt.batch_round_t0_ != Clock::time_point{}
+            ? std::chrono::duration<double, std::milli>(now - rt.batch_round_t0_).count()
+            : 0.0;
+    rt.batch_round_t0_ = now;
+    int batch_total_kept = 0;
+    bool uniform_mode = true, have_mode = false;
+    DrafterKind batch_mode = DrafterKind::Block;
     for (int i = 0; i < n; ++i) {
         Session& s = *static_cast<Session*>(sessions[i]);
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
-        if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
+        if (Tw > 1 && s.own_) {
+            if (rt.auto_drafter && s.last_drafter_ == DrafterKind::Mtp) s.mtp_cum_.observe(s.dp_, Tw - 1, a);
+            else s.cum_.observe(s.dp_, Tw - 1, a);
+        }
         if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        if (rt.auto_drafter && !s.reading_win_) {
+            SlotArbiter& arb = rt.slot_arbiter(s.b_);
+            arb.observe_tokens(ch.out + s.r0_, s.kept_);
+            arb.observe_round(s.last_drafter_, s.kept_, s.own_ ? (Tw - 1) : 0, batch_round_ms, rt.o.reproducible, Tw);
+            batch_total_kept += s.kept_;
+            const DrafterKind norm_m = is_block_drafter(s.last_drafter_) ? DrafterKind::Block : DrafterKind::Mtp;
+            if (!have_mode) { batch_mode = norm_m; have_mode = true; }
+            else if (batch_mode != norm_m) uniform_mode = false;
+        }
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
         if (!s.reading_win_) {
@@ -320,27 +347,52 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
             for (int e = 0; e < kept[i]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
-    std::string err;
-    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
-        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
-        int64_t p0[basalt::kernels::kVerifyMaxT];
+    if (rt.auto_drafter) {
+        int64_t max_ctx_pos = 0;
+        bool any_think = false;
+        double min_acc = 1.0;
         for (int i = 0; i < n; ++i) {
             const Session& s = *static_cast<Session*>(sessions[i]);
-            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            max_ctx_pos = std::max(max_ctx_pos, s.pos0_ + s.kept_);
+            const SlotArbiter& arb = rt.slot_arbiter(s.b_);
+            any_think = any_think || arb.think.in_think;
+            if (!s.reading_win_) min_acc = std::min(min_acc, arb.current_acc());
         }
-        const basalt::core::OnDevice on_df(0);
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err,
-                                      rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr))
-            return {Status::Error, err};
+        if (n >= 2 && n <= 3 && have_mode && uniform_mode && batch_total_kept > 0)
+            rt.conc_arbiter_.observe(n, batch_mode, batch_total_kept, batch_round_ms, rt.o.reproducible, max_ctx_pos);
+        const int conc_n = std::max(n, rt.slots_running_);
+        for (int i = 0; i < n; ++i) {
+            Session& s = *static_cast<Session*>(sessions[i]);
+            s.next_drafter_ =
+                rt.slot_arbiter(s.b_).choose(conc_n, rt.o.reproducible, &rt.conc_arbiter_, max_ctx_pos, any_think, min_acc);
+        }
     }
-    if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
-        int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
-        int64_t p0[basalt::kernels::kVerifyMaxT];
-        for (int i = 0; i < n; ++i) {
-            const Session& s = *static_cast<Session*>(sessions[i]);
-            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+    std::string err;
+    const bool batch_early_df = std::exchange(rt.batch_early_df_, false);
+    if (rt.auto_drafter) {
+        if (const Result ar = decode_kept_auto_taps(sessions, n, kc, batch_early_df, err); !ar.ok()) return ar;
+    } else {
+        if (rt.df_on && !batch_early_df) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+            int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+            int64_t p0[basalt::kernels::kVerifyMaxT];
+            for (int i = 0; i < n; ++i) {
+                const Session& s = *static_cast<Session*>(sessions[i]);
+                sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            }
+            const basalt::core::OnDevice on_df(0);
+            if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err,
+                                          rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr))
+                return {Status::Error, err};
         }
-        if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
+            int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
+            int64_t p0[basalt::kernels::kVerifyMaxT];
+            for (int i = 0; i < n; ++i) {
+                const Session& s = *static_cast<Session*>(sessions[i]);
+                sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            }
+            if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
+        }
     }
     // the GDN fold: the keep names the window's ticket and each slot as its session took it
     int kb[basalt::kernels::kVerifyMaxT];
@@ -400,6 +452,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
     });
     const int nfull = std::min(count, MR - count);
+    if (rt.auto_drafter) return draft_batch_auto(ss, ord, anchors, pos, want, count, nfull, dc, d0);
     if (rt.dm_on) {   // the MTP proposes T1 per slot, the DMTP block drafts T2..T7 behind it: proposals [T1, d1..d6]
         const cudaStream_t st = ch.v0->stream();
         const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
@@ -545,9 +598,9 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
     if (host_back.th >= 0.0f) rt.mtp.set_host_th(bscale * host_back.th);
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
     // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
-    // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
-    // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
-    bool one_pass = nfull >= 2 && resident;
+    // MTP holds its own VRAM-resident experts and KV stores and runs after target verification completes, so
+    // batched one-pass slot drafting (`draft_slots`, validated by `slots_ok`) wins under partial residency too.
+    bool one_pass = nfull >= 2;
     int pass_check = 0;
 #ifdef BASALT_MTP_SLOT_CHECKS
     // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
@@ -640,16 +693,22 @@ Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const Dr
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int Session::own_window(const float* chance, int n) const {
-    const int cap = (e_.df_on || e_.dm_on) ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    const DrafterKind mode = e_.auto_drafter ? (solo_now() ? e_.solo_last_drafter_ : last_drafter_)
+                                             : ((e_.df_on || e_.dm_on) ? DrafterKind::Block : DrafterKind::Mtp);
+    const bool is_block = is_block_drafter(mode);
+    const bool is_dmtp = (mode == DrafterKind::Block) && e_.dm_on;
+    const int cap = is_block ? e_.S : e_.S_mtp;
+    if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on)
+        return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
-    const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    const basalt::core::DraftCumAdapt& cum =
+        (e_.auto_drafter && !is_block) ? (solo_now() ? e_.solo_mtp_cum_ : mtp_cum_) : (solo_now() ? e_.solo_cum_ : cum_);
     // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
+    const float threshold = (is_dmtp ? 0.65f : 1.0f) * (is_block ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
@@ -791,9 +850,12 @@ void Session::end_prompt() {
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
-    if (!hist.empty() && e_.slots_running_ <= 1)
+    if (!hist.empty() && e_.slots_running_ <= 1) {
+        e_.refresh_file_tier_flags();
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
-                               e_.g.n_expert, e_.peer);
+                               e_.g.n_expert, e_.peer, e_.file_tier_flags_);
+        e_.sticky_experts_.observe_prompt(hist, hist_tokens, e_.host_res, !e_.file_tier_flags_.empty());
+    }
 }
 
 Result Session::round_begin(int running) {

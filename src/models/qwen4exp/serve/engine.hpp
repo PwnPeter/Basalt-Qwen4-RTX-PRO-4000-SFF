@@ -13,6 +13,8 @@
 #include "pipe_gate.hpp"
 #include "reading_claims.hpp"
 #include "beside_mail.hpp"
+#include "drafter_arbiter.hpp"
+#include "hot_expert_stickiness.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -138,7 +140,8 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
-                            int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            std::span<const uint8_t> on_file = {});
 
 
 class Session;
@@ -551,6 +554,7 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
+    void refresh_file_tier_flags();
     SwapRankInput rank_input();
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
@@ -717,9 +721,26 @@ private:
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
+    basalt::model::Result solo_draft_mtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_end(int32_t* ids, float* conf, int max_n, int& n);
+    DrafterKind choose_solo_drafter();
+    ThinkTagConfig think_tags_{};
+    ConcurrencyArbiter conc_arbiter_{};
+    std::vector<SlotArbiter> slot_arbiters_{};
+    SlotArbiter& slot_arbiter(int b) {
+        if (slot_arbiters_.empty()) slot_arbiters_.resize(1);
+        const size_t idx = (b >= 0 && (size_t) b < slot_arbiters_.size()) ? (size_t) b : 0;
+        return slot_arbiters_[idx];
+    }
+    basalt::core::DraftCumAdapt solo_mtp_cum_{basalt::core::DraftCumTable::Mtp};
+    DrafterKind solo_last_drafter_ = DrafterKind::Block;
+    DrafterKind solo_next_drafter_ = DrafterKind::Block;
+    bool solo_is_reading_ = false;
+    Clock::time_point solo_win_t0_{};
+    Clock::time_point solo_round_t0_{};
+    Clock::time_point batch_round_t0_{};
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
@@ -728,6 +749,8 @@ private:
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
+    bool batch_early_df_ = false;   // the block drafter committed the batch window's rows from its taps (commit_window_after)
+    std::string batch_early_df_err_;
     bool solo_own_ = false;
     basalt::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
@@ -844,6 +867,8 @@ private:
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int slots_running_ = 1;            ///< the slots of the last round
+    std::vector<uint8_t> file_tier_flags_{};   ///< per-expert flag: 1 when currently served from SSD/file tier
+    HotExpertStickiness sticky_experts_{};     ///< cross-request hot-expert pinning for SSD-backed tiers
 
     int init_prompt();
     int init_verify();

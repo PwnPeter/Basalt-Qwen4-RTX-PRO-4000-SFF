@@ -207,6 +207,7 @@ int dispatch(Context& context) {
             .window_arena_planned = window_arena_planned,
             .dmtp = dmtp,
             .dm_on = dm_on,
+            .auto_drafter = o.drafter_auto && mtp_on && (df_on || dm_on),
             .mtp_kv = mtp_kv,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,

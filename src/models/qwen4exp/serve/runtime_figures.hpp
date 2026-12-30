@@ -101,6 +101,7 @@ struct Context {
     const uint64_t window_arena_planned;   ///< the verify window's arena the auto cache was sized for (0: not sized)
     basalt::core::DmtpDrafter& dmtp;   ///< the DMTP drafter: the MTP's T1 plus a block for T2..T7 (dm_on)
     const bool& dm_on;
+    bool auto_drafter = false;         ///< adaptive Block (dmtp/dflash2) <-> MTP switching active
     const basalt::core::QsaState* const& mtp_kv;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;

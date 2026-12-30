@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "cpu_prefill_policy.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -25,6 +26,7 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
         // share at which the CPU and the GPU's streaming end together.  "Outside" is the cache's own table, not
         // the residency of this read: the slots a read lends, and which lent experts keep a RAM copy, follow its
         // loan (its chunk, the K/V mode's staging), and the CPU rounds an expert differently from the GPU.
+        const int32_t row_cap = cpu_prefill_row_cap(m.link_gbps, lay.max_blob);
         std::vector<std::pair<int32_t, int32_t>> cand;   // (rows, expert)
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
@@ -34,7 +36,7 @@ void Prefill::Run::Chunk::Experts::Group::cpu_select() {
             ++n_stream;
             int fd = -1;
             uint64_t fo = 0;
-            if (c <= basalt::kernels::cpu::MAXT && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
+            if (c <= row_cap && (m.src->pinned(l, e) || !m.src->file_extent(l, e, fd, fo)))
                 cand.emplace_back(c, e);
         }
         std::sort(cand.begin(), cand.end());
@@ -89,9 +91,9 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         if (per_exp) per_fmts->reserve((size_t) m.g->n_expert);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             if (!on_cpu[(size_t) e]) continue;
-            kc::ExpertJobMulti j;
-            j.blob = m.src->blob(l, e);
-            if (j.blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
+            const uint8_t* const blob = m.src->blob(l, e);
+            if (blob == nullptr) { err = "prefill: expert source has no blob"; return false; }
+            const kc::NativeFmt* fmt_ptr = nullptr;
             if (per_exp) {
                 kc::NativeFmt ef;
                 std::string ferr;
@@ -101,17 +103,23 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
                     return false;
                 }
                 per_fmts->push_back(ef);
-                j.fmt = &per_fmts->back();
+                fmt_ptr = &per_fmts->back();
             }
-            j.nt = m.cnt[(size_t) e];
-            for (int r = 0; r < j.nt; ++r) {
-                const int64_t pr = (int64_t) m.off[(size_t) e] + r;
-                const size_t slot = (size_t) m.cpu_inputs.slot[(size_t) src_h[(size_t) pr]];
-                if (q2) j.act[r] = &m.cpu_actq[slot];
-                else j.nact[r] = m.cpu_nact.data() + slot * act_stride;
-                j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
+            const int32_t cnt_e = m.cnt[(size_t) e];
+            for (const CpuJobSlice sl : cpu_prefill_job_slices(cnt_e, kc::MAXT)) {
+                kc::ExpertJobMulti j;
+                j.blob = blob;
+                j.fmt = fmt_ptr;
+                j.nt = sl.nt;
+                for (int r = 0; r < j.nt; ++r) {
+                    const int64_t pr = (int64_t) m.off[(size_t) e] + sl.offset + r;
+                    const size_t slot = (size_t) m.cpu_inputs.slot[(size_t) src_h[(size_t) pr]];
+                    if (q2) j.act[r] = &m.cpu_actq[slot];
+                    else j.nact[r] = m.cpu_nact.data() + slot * act_stride;
+                    j.out[r] = m.cpu_rows + (size_t) (pr - r0c) * N;
+                }
+                m.cpu_jobs.push_back(j);
             }
-            m.cpu_jobs.push_back(j);
         }
         if (copy_cpu_inputs(m.cpu_rows, m.mixed, (size_t) N, m.cpu_inputs.tokens, m.cpu_s) != cudaSuccess) {
             cudaStreamSynchronize(m.cpu_s);

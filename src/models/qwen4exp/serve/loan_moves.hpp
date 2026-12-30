@@ -110,6 +110,19 @@ private:
 /// and the single-slot partial path warns and continues.
 std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed);
 
+/// Whether a decode round/window must block synchronously for the async prompt-loan return.
+/// Partial-residency engines (`cpu_misses == true`, e.g. RTX PRO 4000 24 GiB) serve still-in-flight lent experts
+/// from RAM on the CPU while publishing landed 64-expert batches asynchronously each window, avoiding a 140-300 ms
+/// PCIe refill stall on TTFT even when serving with `--max-running > 1`.
+inline bool loan_return_must_wait(bool residency_pending, bool has_failed, bool cpu_misses) {
+    return residency_pending || has_failed || !cpu_misses;
+}
+
+/// Adaptive victim ranking defers until an async loan return finishes so it never ranks around loan-protected experts.
+inline bool loan_return_allow_adapt(bool loan_active) {
+    return !loan_active;
+}
+
 /// One trade before a loan or the KV takes the cache's slots from `first` on: `hot`, an expert there that the decoding
 /// slots routed lately, takes slot `to` below `first` from `cold`, a less-routed expert of its layer with a RAM copy,
 /// which takes `hot`'s slot `from`.  `from_ram`: `from` holds no expert (a loan still out laid its buffers there), so
@@ -136,6 +149,93 @@ bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_
 /// A single chunk in the only slot needs neither.
 inline uint64_t own_headroom(int64_t slots, int64_t tokens, int64_t chunk) {
     return slots <= 1 && tokens <= chunk ? 128ull << 20 : 1ull << 30;
+}
+
+/// Exclusive short-prompt (`T <= 4096`) zero-loan workspace sizing policy:
+/// when a single-card exclusive prompt fits in one chunk of at most 4096 tokens, shrinking the prefill expert
+/// staging ring from 256 slots down to 48 (or 36 when tighter, still `> STAGE = 32` so `stream_all` and
+/// `fp4_fused_layout` remain enabled) cuts workspace VRAM to ~420-520 MiB so it allocates cleanly in `p.own`
+/// from free VRAM without borrowing expert-cache slots (eliminating ~55 ms PCIe streaming + ~60 ms loan return).
+inline constexpr int64_t kZeroLoanMaxTokens = 4096;
+inline constexpr int kZeroLoanRingPreferred = 48;
+inline constexpr int kZeroLoanRingTight = 36;
+inline constexpr uint64_t kZeroLoanFloorGuardBytes = 64ull << 20;
+
+/// Free-VRAM floor kept untouched when allocating a temporary exclusive `T <= 4096` workspace (`p.own`).
+/// Honors an explicit user `--vram-reserve-mib`, while using the driver's floor + guard when reserve is default.
+inline uint64_t zero_loan_own_floor(uint64_t reserve_bytes, bool reserve_given, uint64_t driver_floor_bytes) {
+    const uint64_t guard_floor = driver_floor_bytes + kZeroLoanFloorGuardBytes;
+    if (reserve_given) return reserve_bytes + (128ull << 20);
+    return reserve_bytes < guard_floor ? reserve_bytes : guard_floor;
+}
+
+struct ZeroLoanWorkspaceInput {
+    bool keep_loan_flag = false;
+    bool beside = false;
+    bool single_stage = true;
+    int64_t tokens = 0;
+    int64_t chunk = 0;
+    uint64_t free_bytes = 0;
+    uint64_t reserve_bytes = 0;
+    bool reserve_given = false;
+    uint64_t driver_floor_bytes = 128ull << 20;
+    uint64_t need_preferred_bytes = 0;   // bytes_needed at kZeroLoanRingPreferred (48)
+    uint64_t need_tight_bytes = 0;       // bytes_needed at kZeroLoanRingTight (36)
+};
+
+struct ZeroLoanWorkspacePlan {
+    bool eligible = false;
+    bool fits = false;
+    int ring_depth = 0;
+    uint64_t need_bytes = 0;
+    uint64_t floor_bytes = 0;
+    uint64_t shortfall_bytes = 0;
+};
+
+inline ZeroLoanWorkspacePlan plan_zero_loan_workspace(const ZeroLoanWorkspaceInput& in) {
+    ZeroLoanWorkspacePlan plan;
+    if (in.keep_loan_flag || in.beside || !in.single_stage || in.tokens <= 0 || in.chunk <= 0 ||
+        in.tokens > in.chunk || in.chunk > kZeroLoanMaxTokens) {
+        return plan;
+    }
+    plan.eligible = true;
+    plan.floor_bytes = zero_loan_own_floor(in.reserve_bytes, in.reserve_given, in.driver_floor_bytes);
+    if (in.need_preferred_bytes > 0 && own_buffers_fit(in.free_bytes, plan.floor_bytes, in.need_preferred_bytes)) {
+        plan.fits = true;
+        plan.ring_depth = kZeroLoanRingPreferred;
+        plan.need_bytes = in.need_preferred_bytes;
+        plan.shortfall_bytes = 0;
+        return plan;
+    }
+    if (in.need_tight_bytes > 0 && own_buffers_fit(in.free_bytes, plan.floor_bytes, in.need_tight_bytes)) {
+        plan.fits = true;
+        plan.ring_depth = kZeroLoanRingTight;
+        plan.need_bytes = in.need_tight_bytes;
+        plan.shortfall_bytes = 0;
+        return plan;
+    }
+    plan.ring_depth = in.need_tight_bytes > 0 ? kZeroLoanRingTight : kZeroLoanRingPreferred;
+    plan.need_bytes = in.need_tight_bytes > 0 ? in.need_tight_bytes : in.need_preferred_bytes;
+    const uint64_t want_total = plan.floor_bytes + plan.need_bytes;
+    plan.shortfall_bytes = want_total > in.free_bytes ? want_total - in.free_bytes : 0;
+    return plan;
+}
+
+/// Eligibility gate for speculative early `Dflash2Drafter::commit_window_after()` during batch windows (`R <= 16`).
+/// Every segment must stay within `block` rows so speculatively committed rejected suffix tokens cannot wrap the
+/// drafter's context ring before the next draft block overwrites them.
+inline constexpr int kBatchEarlyDfMaxRows = 16;
+
+inline bool batch_early_df_commit_ok(bool df_on, bool df_early_off, bool multi_gpu, bool pipe_batch_on,
+                                     bool has_taps_event, int R, const int* lens, int n, int block) {
+    if (!df_on || df_early_off || multi_gpu || pipe_batch_on || !has_taps_event) return false;
+    if (n < 1 || R < 1 || R > kBatchEarlyDfMaxRows || block < 2 || lens == nullptr) return false;
+    int sum = 0;
+    for (int i = 0; i < n; ++i) {
+        if (lens[i] < 1 || lens[i] > block) return false;
+        sum += lens[i];
+    }
+    return sum == R;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

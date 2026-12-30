@@ -14,7 +14,7 @@ namespace {
 
 constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
 constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
-constexpr int kReaders = 8;              // threads issuing the reads
+constexpr int kReaders = 16;             // threads issuing the reads (saturate NVMe for file-tier MXFP8)
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
 

@@ -255,6 +255,8 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     }
     if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
+    if (dm_on) dmtp.drop_deferred(b);
+    if (auto_drafter) slot_arbiter(b).reset();
     return {};
 }
 
@@ -694,6 +696,12 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
         }
     }
     if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
+    if (df_on) dflash2.drop_deferred(b);
+    if (dm_on) dmtp.drop_deferred(b);
+    if (auto_drafter) {
+        if (mtp_on) mtp.drop_rows(mtp_store_for_slot(b));
+        slot_arbiter(b).reset();
+    }
     return {};
 }
 

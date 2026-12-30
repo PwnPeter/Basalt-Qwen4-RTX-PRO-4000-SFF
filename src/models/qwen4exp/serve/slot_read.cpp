@@ -198,6 +198,13 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     }
     if (df_on && claimed) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
     if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
+    if (auto_drafter && claimed) {
+        slot_arbiter(b).seed_from_prompt(ids32, last + 1);
+        if (r.pos == 0) {
+            if (df_on) dflash2.drop_deferred(b);
+            if (dm_on) dmtp.drop_deferred(b);
+        }
+    }
     if (!df_rings(b, e)) return 1;
     df_read_sess = b;
     sp.should_stop = [&] { return r.stop && r.stop(); };

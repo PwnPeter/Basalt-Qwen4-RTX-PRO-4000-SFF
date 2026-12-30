@@ -8,6 +8,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/host_plan.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -22,6 +24,23 @@ using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    if (m.ple_emb_host_cap[buf] < (size_t) T) {
+        const core::OnDevice od(m.device);
+        const size_t cap = (size_t) std::max<int64_t>(T, std::min<int64_t>(m.T_max, 4096));
+        if (m.ple_emb_host[buf] && m.ple_pageable[buf].empty()) cudaFreeHost(m.ple_emb_host[buf]);
+        m.ple_emb_host[buf] = nullptr;
+        m.ple_pageable[buf].clear();
+        m.ple_emb_host_cap[buf] = 0;
+        if (core::host_alloc((void**) &m.ple_emb_host[buf], cap * (size_t) N * sizeof(float), cudaHostAllocDefault) !=
+            cudaSuccess) {
+            cudaGetLastError();
+            m.ple_pageable[buf].resize(cap * (size_t) N);
+            m.ple_emb_host[buf] = m.ple_pageable[buf].data();
+        }
+        m.ple_emb_host_cap[buf] = cap;
+    }
+    const size_t need_ids = (size_t) T * basalt::kernels::PLE_N_HEADS;
+    if (m.ple_rows[buf].size() < need_ids) m.ple_rows[buf].resize(need_ids);
     if (m.tp_sync != nullptr && m.tp_ple != nullptr) {
         TpPleShare& sh = *m.tp_ple;
         if (m.tp_sync->rank == 1) {
@@ -66,7 +85,7 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
                                          m.ple_emb_host[buf] + a * N, pe);
     };
-    constexpr int64_t kPerThread = 2048;
+    constexpr int64_t kPerThread = 1024;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
     bool ok = true;
     if (nt == 1) {

@@ -44,8 +44,18 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
-                                   (cudaStream_t) stream>>>(h, e, R, n_embd, hc);
+    const bool aligned16 = (n_embd & 3) == 0 && (reinterpret_cast<uintptr_t>(h) & 15u) == 0 &&
+                           (reinterpret_cast<uintptr_t>(e) & 15u) == 0 && (reinterpret_cast<uintptr_t>(R) & 15u) == 0;
+    if (aligned16) {
+        const int64_t n4 = n_embd / 4;
+        add_streams_broadcast_v4_kernel<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) n_tok), 256, 0,
+                                          (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(h),
+                                                                   reinterpret_cast<const float4*>(e),
+                                                                   reinterpret_cast<float4*>(R), n4, hc);
+    } else {
+        add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                       (cudaStream_t) stream>>>(h, e, R, n_embd, hc);
+    }
     check("add_streams_broadcast");
 }
 
@@ -192,8 +202,12 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
         basalt::log::error("basalt", "gdn_conv_l2_multi: invalid arguments");
         std::exit(1);
     }
-    launch_pdl(gdn_conv_l2_multi_kernel, dim3((unsigned) (channels / S), (unsigned) n_tok), dim3(S), 0,
-               (cudaStream_t) stream, history, qkv, conv_w, h, channels, qk_heads, eps, t_begin);
+    if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) == 0)
+        launch_pdl(gdn_conv_l2_multi_kernel<true>, dim3((unsigned) (channels / S), (unsigned) n_tok), dim3(S), 0,
+                   (cudaStream_t) stream, history, qkv, conv_w, h, channels, qk_heads, eps, t_begin);
+    else
+        launch_pdl(gdn_conv_l2_multi_kernel<false>, dim3((unsigned) (channels / S), (unsigned) n_tok), dim3(S), 0,
+                   (cudaStream_t) stream, history, qkv, conv_w, h, channels, qk_heads, eps, t_begin);
     check("gdn_conv_l2_multi");
 }
 
@@ -203,8 +217,12 @@ void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, cons
         basalt::log::error("basalt", "gdn_conv_l2_seg: invalid arguments");
         std::exit(1);
     }
-    launch_pdl(gdn_conv_l2_seg_kernel, dim3((unsigned) (channels / S), (unsigned) n_rows), dim3(S), 0,
-               (cudaStream_t) stream, rows, hist_off, qkv, conv_w, h, channels, qk_heads, eps);
+    if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) == 0)
+        launch_pdl(gdn_conv_l2_seg_kernel<true>, dim3((unsigned) (channels / S), (unsigned) n_rows), dim3(S), 0,
+                   (cudaStream_t) stream, rows, hist_off, qkv, conv_w, h, channels, qk_heads, eps);
+    else
+        launch_pdl(gdn_conv_l2_seg_kernel<false>, dim3((unsigned) (channels / S), (unsigned) n_rows), dim3(S), 0,
+                   (cudaStream_t) stream, rows, hist_off, qkv, conv_w, h, channels, qk_heads, eps);
     check("gdn_conv_l2_seg");
 }
 
@@ -445,14 +463,31 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    broadcast_streams_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
-                               (cudaStream_t) stream>>>(x, R, n_embd, hc);
+    const bool aligned16 = (n_embd & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+                           (reinterpret_cast<uintptr_t>(R) & 15u) == 0;
+    if (aligned16) {
+        const int64_t n4 = n_embd / 4;
+        broadcast_streams_v4_kernel<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) n_tok), 256, 0,
+                                      (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(x),
+                                                               reinterpret_cast<float4*>(R), n4, hc);
+    } else {
+        broadcast_streams_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                   (cudaStream_t) stream>>>(x, R, n_embd, hc);
+    }
     check("broadcast_streams");
 }
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
-    const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
-    copy_indexed_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, stride, index, n);
+    if ((n & 3) == 0 && (stride & 3) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(src) & 15u) == 0) {
+        const int64_t n4 = n >> 2;
+        const unsigned blocks = (unsigned) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+        copy_indexed_v4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(src), stride >> 2, index, n4);
+    } else {
+        const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
+        copy_indexed_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, stride, index, n);
+    }
     check("copy_indexed");
 }
 

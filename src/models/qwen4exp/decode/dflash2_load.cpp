@@ -397,6 +397,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
+    deferred_.assign(rings_.size(), DeferredTapBuf{});
     if (!rings_for(0, err)) return false;
     const int B = c_.block;
     // the draft scratch: a block per batch slot (draft takes the first block's rows)
@@ -446,6 +447,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && cudaEventCreateWithFlags(&prompt_done_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && mapped_shared_ && cudaEventCreateWithFlags(&lane0_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);

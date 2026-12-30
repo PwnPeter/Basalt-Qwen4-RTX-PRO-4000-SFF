@@ -260,6 +260,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (v_.df_hc_mean_) dflash2_tap(Rt(0), n, (int) HC, (int) N, v_.df_taps_ + tap * N, v_.df_ld_, cs);
         else copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.mixed_, N, n, cs);
     }
+    if (tap >= 0 && !taps_ev_recorded && T <= 16 && v_.df_taps_event() != nullptr && cs == v_.cs_) {
+        int max_tap = v_.df_layers_[0];
+        for (int dl : v_.df_layers_) if (dl > max_tap) max_tap = dl;
+        if (l == max_tap + 1 && max_tap < (int) g.n_layers - 1) {
+            cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+            taps_ev_recorded = true;
+        }
+    }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

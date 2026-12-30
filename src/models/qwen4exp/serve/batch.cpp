@@ -8,6 +8,7 @@
 #include "session.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -24,17 +25,21 @@ uint64_t Engine::row_hash(int c, int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool Engine::round_begin(int running, std::string& e) {
-    // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
-    // loan-protected experts would pick different victims than the synchronous refill's restored residency.
-    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
-        !finish_loan_return(true, e)) return false;
+    // Complete synchronously when residency upload is pending, a copy error latched, or the verifier cannot serve
+    // in-flight lent experts on the CPU; otherwise publish landed 64-expert batches non-blockingly and defer
+    // adaptive ranking until the async return finishes so TTFT never stalls on a 140-300 ms PCIe refill.
+    if (loan_return_.residency_pending || loan_return_.state.active() || !loan_return_.failed.empty()) {
+        const bool must_wait =
+            loan_return_must_wait(loan_return_.residency_pending, !loan_return_.failed.empty(), ver.loan_cpu_misses());
+        if (!finish_loan_return(must_wait, e)) return false;
+    }
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
         if (pipe_since_upkeep_ >= Engine::kPipeUpkeepJobs) ++bt_drain_upkeep;
     }
     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
     pipe_ok_ = false;
-    if (!keep_own_) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
+    if (!keep_own_ && !(df_on && dflash2.prompt_commit_pending())) {   // reclaimed once no read or async final-chunk draft commit is open
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
@@ -123,7 +128,7 @@ bool Engine::round_begin(int running, std::string& e) {
                     }
                 }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            } else if (loan_return_allow_adapt(loan_return_.state.active()) && ba_win % o.adapt_every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
@@ -319,13 +324,56 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         }
     }
     // A multi-slot server waits for the whole publication, never routing around a missing expert.
-    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
+    if (!finish_loan_return(loan_return_must_wait(loan_return_.residency_pending, !loan_return_.failed.empty(),
+                                                  ver.loan_cpu_misses(R)),
+                            e))
+        return false;
+    batch_early_df_ = false;
+    batch_early_df_err_.clear();
+    bool auto_all_block_clean = true;
+    if (auto_drafter && df_on) {
+        for (int i = 0; i < n; ++i) {
+            if (!is_block_drafter(ss[i]->next_drafter_) || dflash2.deferred_count(ss[i]->b_) > 0) {
+                auto_all_block_clean = false;
+                break;
+            }
+        }
+    }
+    const bool arm_early_df = batch_early_df_commit_ok(
+        df_on && auto_all_block_clean, df_early_off, multi_gpu || tp.active, pipe_batch_on,
+        ch.v0->df_taps_event() != nullptr, R, lens, n, df_on ? dflash2.config().block : 0);
+    if (arm_early_df) {
+        std::array<int, MR> sb{}, r0{}, nn{};
+        std::array<int64_t, MR> p0{};
+        for (int i = 0; i < n; ++i) {
+            const Session& s = *ss[i];
+            sb[(size_t) i] = s.b_;
+            r0[(size_t) i] = s.r0_;
+            nn[(size_t) i] = s.rows_;
+            p0[(size_t) i] = s.pos0_;
+        }
+        ch.v0->set_taps_hook([this, v0 = ch.v0, sb, r0, nn, p0, n] {
+            const basalt::core::OnDevice on_df(0);
+            batch_early_df_ = dflash2.commit_window_after(
+                v0->df_taps_event(), sb.data(), r0.data(), nn.data(), p0.data(), n, v0->stream(), batch_early_df_err_);
+            if (!batch_early_df_ && batch_early_df_err_.empty())
+                batch_early_df_err_ = "dflash2: the early batch commit failed";
+        });
+    }
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
-    if (!ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn, w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e)) {
+    if (batch_round_t0_ == Clock::time_point{}) batch_round_t0_ = w.w0;
+    const bool ran = ch.v0->run_slot_segs_one(slots, lens, n, tok, pos, win_pool_fn,
+                                              w.chain != 0 ? (void*) &split_drive_b : win_pool_user, ch.out, e);
+    if (arm_early_df) ch.v0->set_taps_hook(nullptr);
+    if (!ran) {
         if ((!w.piped || !ch.v0->zero_doorbell()) && drive.d.failed && drive.d.fail) e = drive.d.fail;
         if (!w.piped && drive.d.failed) ch.v0->fold_revoke_window();   // the verifier confirmed a window whose pool failed
+        return false;
+    }
+    if (!batch_early_df_err_.empty()) {
+        e = batch_early_df_err_;
         return false;
     }
     return true;

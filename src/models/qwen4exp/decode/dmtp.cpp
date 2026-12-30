@@ -167,9 +167,9 @@ void DmtpDrafter::gemm(wg::Format fmt, const Mat* w, const int64_t* rows, float*
     wg::gemm(cl, act, T, ws, s);
 }
 
-void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0) {
+void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0, bool xhat_ready) {
     const int64_t N = n_embd_, wide = (int64_t) c_.hc * N, lr = c_.hc_lowrank;
-    dk::dmtp_hc_norm(x_ + (size_t) row0 * wide, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
+    if (!xhat_ready) dk::dmtp_hc_norm(x_ + (size_t) row0 * wide, m.norm, c_.eps, T, c_.hc, N, xhat_, s);
     wg::pack(xhat_, wide, wide, T, act_, s);
     {
         const Mat w[2] = {m.down, inject};
@@ -198,7 +198,76 @@ void DmtpDrafter::mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, 
     dk::dmtp_mix_mean(mixw_, xhat_, T, c_.hc, N, out, s);
 }
 
-bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+void DmtpDrafter::drop_deferred(int sess) {
+    if (sess >= 0 && (size_t) sess < deferred_.size()) deferred_[(size_t) sess].meta.clear();
+}
+
+int DmtpDrafter::deferred_count(int sess) const {
+    return (sess >= 0 && (size_t) sess < deferred_.size()) ? deferred_[(size_t) sess].meta.size() : 0;
+}
+
+bool DmtpDrafter::defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
+    if (n <= 0) return true;
+    if (sess < 0 || (size_t) sess >= deferred_.size() || row0 < 0 || row0 + n > kTapRows) {
+        err = "dmtp: deferred tap copy outside the drafter's rows";
+        return false;
+    }
+    DeferredTapBuf& d = deferred_[(size_t) sess];
+    // Preserve full-attention DMTP K/V contiguity by flushing before a wrap whenever full-attention layers exist.
+    if (!c_.full_layers.empty() && !d.meta.empty() && d.meta.size() + n > DeferredTapRingMeta::kCap) {
+        if (!flush_deferred(sess, s, err)) return false;
+    }
+    const int64_t ld = tap_ld();
+    if (d.buf == nullptr) {
+        bool ok = true;
+        const size_t bytes = (size_t) DeferredTapRingMeta::kCap * (size_t) ld * sizeof(uint16_t);
+        d.buf = static_cast<uint16_t*>(dev(bytes, ok));
+        if (!ok || d.buf == nullptr) {
+            err = "dmtp: out of device memory for deferred tap ring";
+            return false;
+        }
+    }
+    DeferredTapRingMeta::CopySpan spans[2];
+    const int ns = d.meta.push(pos, n, spans);
+    const uint16_t* src_base = lane_[0].taps + (size_t) row0 * (size_t) ld;
+    for (int k = 0; k < ns; ++k) {
+        const cudaError_t e =
+            cudaMemcpyAsync(d.buf + (size_t) spans[k].dst_row * (size_t) ld,
+                            src_base + (size_t) spans[k].src_off * (size_t) ld,
+                            (size_t) spans[k].len * (size_t) ld * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s);
+        if (e != cudaSuccess) {
+            err = std::string("dmtp: defer_taps: ") + cudaGetErrorString(e);
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool DmtpDrafter::flush_deferred(int sess, cudaStream_t s, std::string& err) {
+    if (sess < 0 || (size_t) sess >= deferred_.size()) return true;
+    DeferredTapBuf& d = deferred_[(size_t) sess];
+    if (d.meta.empty()) return true;
+    DeferredTapRingMeta::FlushSpan spans[2];
+    bool had_overflow = false;
+    int64_t first_pos = 0;
+    const int ns = d.meta.take_flush(spans, had_overflow, first_pos);
+    (void) had_overflow;
+    (void) first_pos;
+    const int64_t ld = tap_ld();
+    for (int k = 0; k < ns; ++k) {
+        for (int off = 0; off < spans[k].len; off += kTapRows) {
+            const int cnt = std::min(kTapRows, spans[k].len - off);
+            if (!commit(0, sess, 0, cnt, spans[k].pos0 + off, s, err,
+                        d.buf + (size_t) (spans[k].ring_row + off) * (size_t) ld))
+                return false;
+        }
+    }
+    return true;
+}
+
+bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                         const uint16_t* taps_override) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
         err = "dmtp: a commit outside the drafter's rows";
@@ -206,21 +275,28 @@ bool DmtpDrafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaS
     }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
-    case_note(lane, row0, n, pos, s);
+    if (taps_override == nullptr) case_note(lane, row0, n, pos, s);
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
-    if (ln.at + n > (int64_t) kStages * kTapRows) ln.at = 0;
+    if (ln.at + n > (int64_t) kStages * kTapRows) {
+        if (lane == 0 && cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "dmtp: waiting on prior lane-0 staging failed";
+            return false;
+        }
+        ln.at = 0;
+    }
     int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
     ln.at += n;
     for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
+    const uint16_t* tap_src = (taps_override != nullptr ? taps_override : ln.taps) + (size_t) row0 * K;
     const kernels::PdlScope pdl(true, true);
     {
         const Mat w[1] = {fc_};
         const int64_t r[1] = {N};
         float* y[1] = {ln.ctx};
-        gemm(small_, w, r, y, 1, K, ln.taps + (size_t) row0 * K, n, ln.ws, s);
+        gemm(small_, w, r, y, 1, K, tap_src, n, ln.ws, s);
     }
     wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
     kernels::RopeSpec rope;
@@ -371,7 +447,7 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             kernels::dyn_conv2_bf16(mixed_, dyn_, 4LL * groups, base, act_, B, N, c_.conv_group, s, &segs);
         };
         // attention, between the convolution's two halves; its inject products from the normed streams
-        mix(D.mix_a, D.inject_a, B, s, mixed_);
+        mix(D.mix_a, D.inject_a, B, s, mixed_, 0, /*xhat_ready=*/l > 0);
         wg::pack(mixed_, N, N, B, act_, s);
         conv(D.conv_a, D.base_a);
         {
@@ -406,9 +482,10 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             gemm(big_, w, r, y, 1, AQ, act_, B, lane_[0].ws, s);
         }
         kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_a + 2 * N, y_, B, N, c_.conv_group, s, &segs);
-        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, 0.0f, s);
+        // Fuse gated residual add + MLP input RMSNorm into one pass over x_.
+        dk::dmtp_hc_combine_inj_norm(x_, y_, inject_, D.mix_m.norm, c_.eps, B, c_.hc, N, 0.0f, xhat_, s);
         // the MLP, likewise, its output clamped
-        mix(D.mix_m, D.inject_m, B, s, mixed_);
+        mix(D.mix_m, D.inject_m, B, s, mixed_, 0, /*xhat_ready=*/true);
         wg::pack(mixed_, N, N, B, act_, s);
         conv(D.conv_f, D.base_f);
         const void* act_down = act_;
@@ -438,7 +515,13 @@ void DmtpDrafter::block_seq(int sess, const float* emb, const float* h_mtp, cuda
             gemm(big_, w, r, y, 1, c_.ff, act_down, B, lane_[0].ws, s);
         }
         kernels::dyn_conv2(out_, dyn_ + 2 * groups, 4LL * groups, D.base_f + 2 * N, y_, B, N, c_.conv_group, s, &segs);
-        dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
+        if (l + 1 < c_.layers) {
+            // Fuse gated residual add + next layer's attention input RMSNorm into one pass over x_.
+            dk::dmtp_hc_combine_inj_norm(x_, y_, inject_, L_[(size_t) (l + 1)].mix_a.norm, c_.eps, B, c_.hc, N, c_.clip,
+                                         xhat_, s);
+        } else {
+            dk::dmtp_hc_combine_inj(x_, y_, inject_, B, c_.hc, N, c_.clip, s);
+        }
     }
     // the final mixer's rows are the hidden the head scores: only the scored rows
     mix(final_, Mat{}, Dn, s, hidden_ + (size_t) c_.scored_first * N, c_.scored_first);
@@ -494,21 +577,31 @@ bool DmtpDrafter::capture(int sess, bool staged, const float* emb, const float* 
     }
     bool ok = cudaStreamBeginCapture(own_, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
     if (ok) {
-        // the staging is mapped memory the host writes per round: the copies read it at execution
-        dk::copy_i32_from_mapped(tok_, m_meta_, B, own_);
-        dk::copy_i32_from_mapped(pos3_, m_meta_ + 8, B * 3 + 1, own_);
+        // Batch the mapped host->device staging reads into one launch (eliminates 3 graph launches per round)
+        // with strictly disjoint destination slices so `tok_[t1_slot]` is never written by two threads in parallel.
+        dk::MappedSegs in_sg;
         if (staged) {
-            dk::copy_i32_from_mapped(tok_ + c_.t1_slot, t1_tok_, 1, own_);   // T1 from the MTP's round
-            dk::copy_i32_from_mapped((int32_t*) t1p_, (const int32_t*) t1_prob_, 1, own_);   // its chance
+            if (c_.t1_slot > 0) in_sg.add(tok_, m_meta_, c_.t1_slot);
+            if (c_.t1_slot + 1 < B) in_sg.add(tok_ + c_.t1_slot + 1, m_meta_ + c_.t1_slot + 1, B - (c_.t1_slot + 1));
+            in_sg.add(tok_ + c_.t1_slot, t1_tok_, 1);   // T1 from the MTP's round
+            in_sg.add((int32_t*) t1p_, (const int32_t*) t1_prob_, 1);   // its chance
+        } else {
+            in_sg.add(tok_, m_meta_, B);
+        }
+        in_sg.add(pos3_, m_meta_ + 8, B * 3 + 1);
+        dk::copy_i32_segs_from_mapped(in_sg, own_);
+        if (staged) {
             native_embed()->gather_dev(tok_, 2, emb_, own_);
             cudaMemcpyAsync(emb_ + 2 * n_embd_, mask_x_, (size_t) (B - 2) * (size_t) n_embd_ * 4, cudaMemcpyDeviceToDevice, own_);
         }
         block_seq(sess, staged ? emb_ : emb, h_mtp, own_);
-        if (staged && head_ != nullptr) {   // the round's outputs: T1 and its chance first, then the drafts'
-            dk::copy_i32_from_mapped(m_ids_, tok_ + c_.t1_slot, 1, own_);
-            dk::copy_i32_from_mapped(m_ids_ + 1, ids_, Dn, own_);
-            dk::copy_i32_from_mapped((int32_t*) m_conf_, (const int32_t*) t1p_, 1, own_);
-            dk::copy_i32_from_mapped((int32_t*) (m_conf_ + 1), (const int32_t*) conf_, Dn, own_);
+        if (staged && head_ != nullptr) {   // batch the round's outputs (T1 + drafts + probs) into one launch
+            dk::MappedSegs out_sg;
+            out_sg.add(m_ids_, tok_ + c_.t1_slot, 1);
+            out_sg.add(m_ids_ + 1, ids_, Dn);
+            out_sg.add((int32_t*) m_conf_, (const int32_t*) t1p_, 1);
+            out_sg.add((int32_t*) (m_conf_ + 1), (const int32_t*) conf_, Dn);
+            dk::copy_i32_segs_from_mapped(out_sg, own_);
         }
     }
     cudaGraph_t graph = nullptr;

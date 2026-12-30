@@ -66,6 +66,47 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
     output[col] = sum;
 }
+__global__ void __launch_bounds__(256) combine4(const float4* __restrict__ parts, const float* __restrict__ weights,
+                                                const float4* __restrict__ shared, float4* __restrict__ output,
+                                                int64_t n4, int k, const float* __restrict__ sh_gate) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t tk = blockIdx.y;
+    parts += tk * k * n4;
+    weights += tk * k;
+    if (shared) shared += tk * n4;
+    output += tk * n4;
+    const int64_t col4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col4 >= n4) return;
+    const float w0 = weights[0];
+    const float4 p0 = parts[col4];
+    float sx = p0.x * w0, sy = p0.y * w0, sz = p0.z * w0, sw = p0.w * w0;
+    for (int expert = 1; expert < k; ++expert) {
+        const float w = weights[expert];
+        const float4 p = parts[int64_t(expert) * n4 + col4];
+        sx += p.x * w;
+        sy += p.y * w;
+        sz += p.z * w;
+        sw += p.w * w;
+    }
+    if (shared) {
+        const float4 sh = shared[col4];
+        if (sh_gate) {
+            const float gt = __fdividef(1.0f, 1.0f + __expf(-sh_gate[tk]));
+            sx += sh_mul(sh.x, gt);
+            sy += sh_mul(sh.y, gt);
+            sz += sh_mul(sh.z, gt);
+            sw += sh_mul(sh.w, gt);
+        } else {
+            sx += sh.x;
+            sy += sh.y;
+            sz += sh.z;
+            sw += sh.w;
+        }
+    }
+    output[col4] = make_float4(sx, sy, sz, sw);
+}
+bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
@@ -87,8 +128,15 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         basalt::throw_invalid("native MoE combine requires aligned spans and disjoint output");
-    combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k), nullptr);
+    if ((n_embd & 3) == 0 && aligned16(parts) && aligned16(output) && (!shared || aligned16(shared))) {
+        const int64_t n4 = n_embd / 4;
+        combine4<<<unsigned((n4 + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+            reinterpret_cast<float4*>(output), n4, int(k), nullptr);
+    } else {
+        combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            parts, weights, shared, output, n_embd, int(k), nullptr);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
@@ -96,8 +144,15 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const float* sh_gate) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         basalt::throw_invalid("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
-               static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), sh_gate);
+    if ((n_embd & 3) == 0 && aligned16(parts) && aligned16(output) && (!shared || aligned16(shared))) {
+        const int64_t n4 = n_embd / 4;
+        launch_pdl(combine4, dim3(unsigned((n4 + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+                   static_cast<cudaStream_t>(stream), reinterpret_cast<const float4*>(parts), weights,
+                   reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4, int(k), sh_gate);
+    } else {
+        launch_pdl(combine, dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), dim3(256), 0,
+                   static_cast<cudaStream_t>(stream), parts, weights, shared, output, n_embd, int(k), sh_gate);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }

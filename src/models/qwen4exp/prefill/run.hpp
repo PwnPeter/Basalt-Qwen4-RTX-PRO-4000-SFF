@@ -190,6 +190,18 @@ struct Prefill::Run::Chunk {
         Stager* st;
         ~StagerDone() { if (st) st->finish(); }
     } chunk_stager_done{nullptr};
+    struct PrefetchDone {
+        Stager* st;
+        ~PrefetchDone() { if (st) st->finish_prefetch(); }
+    } chunk_prefetch_done{m.stager.get()};
+    struct AheadDone {
+        Impl& impl;
+        ~AheadDone() {
+            impl.ahead_l2_layer = -1;
+            impl.ahead_pre_layer = -1;
+            if (impl.ahead_stager) impl.ahead_stager->finish();
+        }
+    } ahead_done{m};
     // the stream is issued by its own host thread, so the thread launching the layers' kernels never waits
     // behind a host copy of an unpinned blob (that wait would leave the GPU idle).  The same copies in the same order into the same slots, and a slot is refilled only once
     // the compute stream has recorded that it is done with it: the same results.

@@ -521,7 +521,7 @@ private:
     static constexpr int kRelayRows = 256;
     bool draft_rows(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
                     int* n_drafts);   ///< `draft` with the rows already in the window buffer
-    static constexpr int kPendRows = 32;
+    static constexpr int kPendRows = 64;
     std::vector<float*> pend_R_;                  ///< per sequence: the deferred rows
     std::vector<std::vector<int32_t>> pend_tok_;  ///< their next tokens
     std::vector<int64_t> pend_cell0_;              ///< the first one's cell

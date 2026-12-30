@@ -374,7 +374,7 @@ std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint
     };
     int take = room;
     if (!ok_) {
-        if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+        if (rounds_ % 6 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
         if (trim_rows && !exec_ok(n + take)) {
             int best_c = 0, best_d = (std::numeric_limits<int>::max)();
             for (int cand = 0; cand <= room; ++cand) {

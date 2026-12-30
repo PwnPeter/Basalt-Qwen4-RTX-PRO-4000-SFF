@@ -55,10 +55,16 @@ struct CheckpointPool {
     /// be allocated (none is kept then).  With `pin`, each block is page-locked before its pages are written; one the
     /// driver refuses stays ordinary memory.
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr);
+    /// Allocates `eager_count` blocks of `bytes` now (via `reserve`) and records a lazy pinned reservation budget for
+    /// the remaining `total_count - eager_count` blocks so `take()` backs and page-locks them on demand instead of
+    /// committing and zero-faulting gigabytes of idle host RAM at startup.
+    static bool reserve_lazy(size_t bytes, size_t eager_count, size_t total_count, const HostPin* pin = nullptr);
     /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
     static size_t release_pooled();
     /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
     static size_t reserved_bytes();
+    /// The bytes of lazy reservation slots still waiting to be materialized on demand.
+    static size_t lazy_budget_bytes();
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes();
 };

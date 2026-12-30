@@ -25,7 +25,8 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
-                            int64_t n_expert, const basalt::core::PeerExperts& peer) {
+                            int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            std::span<const uint8_t> on_file) {
     constexpr double kSeedTokens = 64.0;
     constexpr float kSeedKeep = 0.3f;
     constexpr size_t kSeedTop = 32;
@@ -37,14 +38,20 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
         if (hist[i] == 0 || host_res[i] >= 0 || (!loan_experts.empty() && loan_experts[i])) continue;
         allow[i] = 0;
         const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
-        rank.emplace_back((float) hist[i] * (on_peer ? kPeerHeldWeight : 1.0f), i);
+        const bool is_file = !on_peer && i < on_file.size() && on_file[i] != 0;
+        const float weight = on_peer ? kPeerHeldWeight : (is_file ? kFileMissWeight : 1.0f);
+        rank.emplace_back((float) hist[i] * weight, i);
     }
     const size_t k = std::min(rank.size(), kSeedTop);
     std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
                       [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
     const float scale = (float) (kSeedTokens / (double) tokens);
-    for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+    const bool ssd_active = !on_file.empty();
+    for (size_t i = 0; i < hist.size(); ++i) {
+        const float keep = (ssd_active && host_res[i] >= 0) ? kSsdResidentSeedKeep : kSeedKeep;
+        usage[i] = usage[i] * keep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+    }
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each
@@ -186,9 +193,40 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
+void Engine::refresh_file_tier_flags() {
+    if (srcp == nullptr || srcp != &src || g.n_layers <= 0 || g.n_expert <= 0 || host_res.empty()) {
+        file_tier_flags_.clear();
+        return;
+    }
+    const size_t total = (size_t) g.n_layers * (size_t) g.n_expert;
+    if (host_res.size() < total) {
+        file_tier_flags_.clear();
+        return;
+    }
+    file_tier_flags_.assign(total, 0);
+    bool any_file = false;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const size_t off = (size_t) l * (size_t) g.n_expert;
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            if (host_res[off + (size_t) e] >= 0) continue;
+            int fd = -1;
+            uint64_t foff = 0;
+            if (srcp->file_extent(l, e, fd, foff)) {
+                file_tier_flags_[off + (size_t) e] = 1;
+                any_file = true;
+            }
+        }
+    }
+    if (!any_file) file_tier_flags_.clear();
+}
+
 SwapRankInput Engine::rank_input() {
+    refresh_file_tier_flags();
+    const bool ssd_active = !file_tier_flags_.empty();
+    sticky_experts_.refresh_bonuses(host_res, ssd_active);
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts};
+    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts,
+            file_tier_flags_, sticky_experts_.bonus_span(ssd_active)};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -203,11 +241,15 @@ void Engine::rank_ahead() {
     ahead_ready_ = false;
     if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
     const SwapRankInput input = rank_input();
-    const size_t base = (size_t) o.adapt_swaps;
+    const bool ssd_active = !file_tier_flags_.empty();
+    const size_t raw_base = (size_t) o.adapt_swaps;
+    const size_t raw_cap = xq_saturated ? raw_base * (size_t) kSatBoost : raw_base;
+    const size_t cap = sticky_experts_.effective_ssd_swap_cap(raw_cap, ssd_active);
+    const size_t base = std::min(raw_base, cap);
     ahead_across_ = xq_across;
     ahead_base_ = base;
-    ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
-    ahead_satn_ = base * (size_t) kSatRatio;
+    ahead_cap_ = cap;
+    ahead_satn_ = raw_base * (size_t) kSatRatio;
     ahead_in_.take(input);
     ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
     ahead_ready_ = true;
@@ -216,8 +258,9 @@ void Engine::rank_ahead() {
 bool Engine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
-    const size_t cap = (size_t) o.adapt_swaps;
-    rank_swaps(rank_input(), false, cap, cap, 0, ranked_swaps_);
+    const SwapRankInput input = rank_input();
+    const size_t cap = sticky_experts_.effective_ssd_swap_cap((size_t) o.adapt_swaps, !file_tier_flags_.empty());
+    rank_swaps(input, false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
     std::vector<int> staged_on;   // the devices whose adapt streams hold copies back (-1: CUDA0)
     {
@@ -321,6 +364,7 @@ bool Engine::adapt() {
             return false;
         }
     }
+    sticky_experts_.observe_round(drive.d.usage, host_res, !file_tier_flags_.empty());
     for (float& v : drive.d.usage) v *= o.adapt_decay;
     return true;
 }
@@ -340,10 +384,13 @@ bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
-    const size_t base = (size_t) o.adapt_swaps;
-    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    const size_t saturation = base * (size_t) kSatRatio;
     const SwapRankInput input = rank_input();
+    const bool ssd_active = !file_tier_flags_.empty();
+    const size_t raw_base = (size_t) o.adapt_swaps;
+    const size_t raw_cap = xq_saturated ? raw_base * (size_t) kSatBoost : raw_base;
+    const size_t cap = sticky_experts_.effective_ssd_swap_cap(raw_cap, ssd_active);
+    const size_t base = std::min(raw_base, cap);
+    const size_t saturation = raw_base * (size_t) kSatRatio;
     if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
         ahead_satn_ == saturation && ahead_in_.matches(input)) {
         ranked_swaps_.swap(ahead_swaps_);
@@ -460,6 +507,7 @@ bool Engine::xq_round() {
         }
         xq_stage = 1;
     }
+    sticky_experts_.observe_round(drive.d.usage, host_res, !file_tier_flags_.empty());
     for (float& v : drive.d.usage) v *= fast_decay;
     return true;
 }
@@ -641,6 +689,7 @@ int Engine::init_tiers() {
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
     if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+    sticky_experts_.configure((size_t) (g.n_layers * g.n_expert), basalt::platform::ram_reserve());
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
         if (drive.d.usage.empty() || host_res.empty())

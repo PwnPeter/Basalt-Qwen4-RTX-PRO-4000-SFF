@@ -39,6 +39,25 @@ __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __r
     verify_detail::broadcast_column(R + (size_t) t * n * hc + i, nullptr, x[(size_t) t * n + i], n, hc);
 }
 
+__global__ void __launch_bounds__(256) broadcast_streams_v4_kernel(const float4* __restrict__ x,
+                                                                   float4* __restrict__ R, int64_t n4, int hc) {
+    const int t = blockIdx.y;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const float4 v = x[(size_t) t * (size_t) n4 + (size_t) c];
+    float4* dst = R + (size_t) t * (size_t) hc * (size_t) n4 + (size_t) c;
+    for (int k = 0; k < hc; ++k) dst[(size_t) k * (size_t) n4] = v;
+}
+
+__global__ void __launch_bounds__(256) copy_indexed_v4_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
+                                                              int64_t stride4, const int32_t* __restrict__ index,
+                                                              int64_t n4) {
+    const int idx = *index;
+    if (idx < 0) return;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = src[(size_t) idx * (size_t) stride4 + (size_t) i];
+}
+
 __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t stride,
                                     const int32_t* __restrict__ index, int64_t n) {
     const int idx = *index;
@@ -80,6 +99,21 @@ __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const 
     if (i >= n) return;
     const size_t offset = (size_t) t * n * hc + i;
     verify_detail::broadcast_column(R + offset, h + offset, e[(size_t) t * n + i], n, hc);
+}
+
+__global__ void __launch_bounds__(256) add_streams_broadcast_v4_kernel(const float4* __restrict__ h,
+                                                                       const float4* __restrict__ e,
+                                                                       float4* __restrict__ R, int64_t n4, int hc) {
+    const int t = blockIdx.y;
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n4) return;
+    const float4 ev = e[(size_t) t * (size_t) n4 + (size_t) c];
+    const float4* src = h + (size_t) t * (size_t) hc * (size_t) n4 + (size_t) c;
+    float4* dst = R + (size_t) t * (size_t) hc * (size_t) n4 + (size_t) c;
+    for (int k = 0; k < hc; ++k) {
+        const float4 hv = src[(size_t) k * (size_t) n4];
+        dst[(size_t) k * (size_t) n4] = make_float4(hv.x + ev.x, hv.y + ev.y, hv.z + ev.z, hv.w + ev.w);
+    }
 }
 
 __global__ void ident_hits_kernel(const int32_t* __restrict__ ids, int n, int32_t* __restrict__ slot,

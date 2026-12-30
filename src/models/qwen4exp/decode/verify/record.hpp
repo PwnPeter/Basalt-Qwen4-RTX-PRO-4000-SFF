@@ -112,6 +112,7 @@ struct Verifier::WindowRecorder {
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;
+    bool taps_ev_recorded = false;
 };
 
 }  // namespace basalt::core

@@ -35,12 +35,6 @@
 namespace basalt::core {
 namespace wg = basalt::kernels::wgemm;
 
-namespace {
-
-constexpr int kGgmlQ8_0 = 8;
-
-}  // namespace
-
 bool Dflash2Drafter::draft_ok(cudaError_t rc, std::string& err) {
     if (rc == cudaSuccess) return true;
     err = std::string("dflash2: draft: ") + cudaGetErrorString(rc);
@@ -62,6 +56,8 @@ void Dflash2Drafter::destroy_batch_graphs() {
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
+    if (own_ && prompt_done_pending_) (void) cudaStreamSynchronize(own_);
+    if (early_ && early_pending_) (void) cudaStreamSynchronize(early_);
     destroy_batch_graphs();
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
@@ -77,6 +73,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (own_) cudaStreamDestroy(own_);
     if (early_) cudaStreamDestroy(early_);
     if (early_done_) cudaEventDestroy(early_done_);
+    if (prompt_done_ev_) cudaEventDestroy(prompt_done_ev_);
     if (lane0_ev_) cudaEventDestroy(lane0_ev_);
     if (solo_ids_host_) cudaFreeHost(solo_ids_host_);
     for (int b = 0; b < kOutBanks; ++b) {
@@ -338,6 +335,8 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
             return false;
         }
     if (!retire_scratch(err)) return false;
+    if (!wait_prompt_commit(s, err)) return false;
+    if (!wait_early_commit(s, err)) return false;
     ++launch_gen_;
     batch_count_ = 0;
     batch_failed_ = batch_synced_ = false;
@@ -622,7 +621,9 @@ bool Dflash2Drafter::take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* id
     }
     if (!batch_synced_) {
         scratch_in_flight_ = false;
-        batch_failed_ = !draft_ok(cudaStreamSynchronize(s), err);
+        const cudaError_t sync_err =
+            (lane0_ev_recorded_ && lane0_ev_ != nullptr) ? cudaEventSynchronize(lane0_ev_) : cudaStreamSynchronize(s);
+        batch_failed_ = !draft_ok(sync_err, err);
         if (batch_failed_) return false;
         batch_synced_ = true;
     }

@@ -228,8 +228,11 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + prefill_b + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-        const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+        int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
+                                    (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+        rows = solo_series_window_rows(o.serve, !multi_gpu && !tp_on && o.gpus.mode == basalt::program::GpuMode::One,
+                                       o.batch, o.spec, K, *context.df_on || *context.dm_on, o.suffix_draft > 0,
+                                       !o.kv_disk.empty() || o.kv_resident > 0, (int64_t) free_b - fixed, rows, window_b);
         o.window_rows = rows;
         // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
         // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
@@ -366,6 +369,76 @@ int cache_size(Context& context) {
         }
         int64_t slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
         auto_cache_budget_bytes = std::max<int64_t>((int64_t) free_b - reserve, 0);
+        // pin_map, batch_first_bytes, and deferred DMTP allocations are charged after auto_window_rows and
+        // batch_graph_budget. If they pushed a single card below full VRAM expert residency (or left no elastic-KV
+        // headroom for non-solo slots so the very first slot-1 request evicts experts and disables the zero-doorbell
+        // graph), first reclaim optional batch_graph_budget ("never a slot of the expert cache") and then narrow
+        // batch/solo-series window rows if doing so restores 100% permanent VRAM residency with elastic-KV headroom.
+        if (!multi_gpu && !tp_on && !profile.empty()) {
+            const int64_t full_bytes =
+                (int64_t) bytes_for_slot_count(profile_blobs, (int64_t) profile.size(), cache_slot_bytes);
+            const int64_t kv_headroom = (o.serve && kv_floor > 0 && o.batch >= 2 && kv_unbacked > 0)
+                ? (int64_t) std::min<uint64_t>(kv_unbacked, (uint64_t) (o.batch - 1) * (96ull << 20))
+                : 0;
+            const int64_t target_bytes = full_bytes + kv_headroom;
+            if (slots < (int64_t) profile.size() || (kv_headroom > 0 && (int64_t) free_b - reserve < target_bytes)) {
+                if (o.window_graph_bytes > graph_floor) {
+                    const int64_t short_b = target_bytes - ((int64_t) free_b - reserve);
+                    if (short_b > 0) {
+                        const int64_t give = std::min(o.window_graph_bytes - graph_floor, short_b);
+                        o.window_graph_bytes -= give;
+                        late_b -= give;
+                        reserve -= give;
+                        slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
+                        auto_cache_budget_bytes = std::max<int64_t>((int64_t) free_b - reserve, 0);
+                    }
+                }
+                if (slots < (int64_t) profile.size() || (kv_headroom > 0 && (int64_t) free_b - reserve < target_bytes)) {
+                    const int step = batch_windows ? basalt::kernels::kSegMaxT : basalt::kernels::kGlueMaxT;
+                    const int floor_r = batch_windows
+                        ? std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}))
+                        : std::max(o.spec, basalt::kernels::kGlueMaxT);
+                    for (int r = rows - step; r >= floor_r; r -= step) {
+                        const LateBytes lb_r = late_bytes(la, r, 0, false);
+                        int64_t first_r = (int64_t) lb_r.first;
+                        if (o.serve && kv_floor <= 0) {
+                            first_r += (int64_t) batch_first_bytes(
+                                slot_windows, r, 0, o.batch,
+                                batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0,
+                                basalt::core::vmm::granularity());
+                        }
+                        const int64_t late_r = (int64_t) (lb_r.held() - lb_r.draft_bind) + gs_b + first_r + extra_pin_b;
+                        const int64_t res_r = reserve_b + prefill_b + draft_bind + late_r;
+                        const int64_t s_r = slots_within_budget(profile_blobs, (int64_t) free_b - res_r, cache_slot_bytes);
+                        if (s_r >= (int64_t) profile.size() && ((int64_t) free_b - res_r >= target_bytes || r == floor_r)) {
+                            rows = r;
+                            o.window_rows = rows;
+                            context.window_arena_planned =
+                                o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+                            o.window_graph_bytes = (int64_t) batch_graph_budget(
+                                rows, (int64_t) free_b - res_r - target_bytes, batch_windows);
+                            lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);
+                            first_b = (int64_t) lb.first;
+                            if (o.serve && kv_floor <= 0) {
+                                first_b += (int64_t) batch_first_bytes(
+                                    slot_windows, rows, (uint64_t) o.window_graph_bytes, o.batch,
+                                    batch_windows && *context.df_on ? context.dflash2->ring_set_bytes() : 0,
+                                    basalt::core::vmm::granularity());
+                            }
+                            o.first_request_bytes = first_b;
+                            late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
+                            reserve = reserve_b + prefill_b + draft_bind + late_b;
+                            slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
+                            auto_cache_budget_bytes = std::max<int64_t>((int64_t) free_b - reserve, 0);
+                            basalt::log::info("basalt generate",
+                                              "batch windows: %d rows (narrowed after pin/late budget so all %zu experts stay VRAM-resident beside elastic KV)",
+                                              rows, profile.size());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         // chain B needs every expert of the card's layers to have a slot; without them it goes off and its reserve goes back
         if (multi_gpu && *context.pipe_batch_want && slots < (int64_t) (*context.split_at)[0] * g.n_expert) {
             chain_b_off(context, 0);

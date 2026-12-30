@@ -83,18 +83,29 @@ bool SessionRuntime::reserve_checkpoints() {
                            hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
         check_pool = 0;
         check_bytes = 0;
-    } else if (pool + 1 > held &&
-               !basalt::core::CheckpointBytes::allocator_type::reserve(bytes, pool + 1 - held, &basalt::core::kCheckpointPin)) {
-        basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
     } else {
-        check_pool = pool;
-        pinned = bytes * (pool + 1);
-        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
-                          check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
-        if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
-            basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
-                              "per slot can fill the pool and force later turns to reread context",
-                              check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
+        // Keep only the active slots plus one in-flight save block eagerly pinned at startup; materialize the remaining
+        // blocks up to `pool + 1` lazily on demand inside CheckpointPool::take() to avoid burning ~3+ GiB of idle RAM.
+        const size_t total_need = pool + 1;
+        const size_t eager_target = std::min<size_t>(total_need, (size_t) std::max<int64_t>(2, o.batch) + 1);
+        const size_t total_extra = total_need > held ? total_need - held : 0;
+        const size_t eager_extra = eager_target > held ? eager_target - held : 0;
+        if (total_extra > 0 &&
+            !basalt::core::CheckpointBytes::allocator_type::reserve_lazy(bytes, eager_extra, total_extra, &basalt::core::kCheckpointPin)) {
+            basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
+        } else {
+            check_pool = pool;
+            const size_t eager_now = std::max(held, eager_target);
+            pinned = bytes * eager_now;
+            basalt::log::info("basalt serve",
+                              "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save (%zu eager / %.0f MiB page-locked, %zu lazy on-demand)",
+                              check_pool, (double) bytes / 1048576.0, eager_now, (double) pinned / 1048576.0,
+                              total_need > eager_now ? total_need - eager_now : 0);
+            if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
+                basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
+                                  "per slot can fill the pool and force later turns to reread context",
+                                  check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
+        }
     }
     if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part

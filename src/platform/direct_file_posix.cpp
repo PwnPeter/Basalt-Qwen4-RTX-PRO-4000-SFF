@@ -576,8 +576,11 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->uring.init(512)) return true;
 #endif
-    // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
-    const int n = workers == 0 ? 256 : workers;
+    // one blocking read per thread: saturate NVMe queue depth without spawning 256 threads contending on one mutex
+    // under seccomp/containers where io_uring is unavailable.
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int default_n = std::clamp<int>(hw > 0 ? (int) (hw * 2u) : 64, 32, 64);
+    const int n = workers == 0 ? default_n : workers;
     try {
         impl_->pool.reserve(n);
         for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });

@@ -360,10 +360,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
 #pragma unroll
             for (int j = 0; j < 4; ++j) s4[j] /= (float) HC;
             const int64_t i = t * N + d;
-            if (mixed) {
-                *reinterpret_cast<float2*>(mixed + i) = make_float2(s4[0], s4[1]);
-                *reinterpret_cast<float2*>(mixed + i + 2) = make_float2(s4[2], s4[3]);
-            }
+            if (mixed)
+                *reinterpret_cast<float4*>(mixed + i) = make_float4(s4[0], s4[1], s4[2], s4[3]);
             if (mixed16)
                 *reinterpret_cast<uint2*>(mixed16 + i) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
                                                                     (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
@@ -381,6 +379,44 @@ __global__ void gr_silu_q_kernel(const float* __restrict__ lo, int8_t* __restric
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
+    if constexpr (PER % 4 == 0) {
+        constexpr int V4 = PER / 4;
+        float v[V4][4];
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < V4; ++i) {
+            const float4 in = *reinterpret_cast<const float4*>(lo + t * LR + i * 128 + lane * 4);
+            const float raw[4] = {in.x, in.y, in.z, in.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = raw[j] / (float) HC;
+                const float y = x / (1.0f + __expf(-x));
+                v[i][j] = F8 ? y : __uint_as_float((uint32_t) bf(y) << 16);
+                amax = fmaxf(amax, fabsf(v[i][j]));
+            }
+        }
+        amax = basalt::prefill::i8::warp_amax(amax);
+        if constexpr (F8) {
+            const float scale = amax > 0.0f ? amax / 448.0f : 0.0f, inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+#pragma unroll
+            for (int i = 0; i < V4; ++i) {
+                const __nv_fp8x2_storage_t lo2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(v[i][0] * inv, v[i][1] * inv), __NV_SATFINITE, __NV_E4M3);
+                const __nv_fp8x2_storage_t hi2 = __nv_cvt_float2_to_fp8x2(
+                    make_float2(v[i][2] * inv, v[i][3] * inv), __NV_SATFINITE, __NV_E4M3);
+                *reinterpret_cast<uint32_t*>(lq + t * LR + i * 128 + lane * 4) =
+                    (uint32_t) lo2 | ((uint32_t) hi2 << 16);
+            }
+            if (lane == 0) ls[t] = scale;
+        } else {
+            const float inv = basalt::prefill::i8::row_inv(amax);
+#pragma unroll
+            for (int i = 0; i < V4; ++i)
+                basalt::prefill::i8::codes4(lq + t * LR + i * 128 + lane * 4, v[i][0], v[i][1], v[i][2], v[i][3], inv);
+            if (lane == 0) ls[t] = basalt::prefill::i8::row_scale(amax);
+        }
+        return;
+    }
     float v[PER];
     float amax = 0.0f;
 #pragma unroll
@@ -609,19 +645,41 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
     }
     if (mixed_h) mixed_h[i] = hf(s);
 }
-// hc_read_kernel's write alone
+// hc_read_kernel's write alone (vectorized 128-bit uint4 = 8 BF16 elements per thread)
 __global__ void gr_write_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo, const float* __restrict__ inj,
                                 int64_t T) {
+    constexpr int64_t N8 = N / 8;
+    constexpr int64_t D8 = D / 8;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * D) return;
-    const int64_t t = i / D, c = (i % D) / N, d = i % N;
-    R[i] = bf(fmaf(bfv(bo[t * N + d]), 2.0f * sigm(inj[t * HC + c] / (float) HC), bfv(R[i])));
+    if (i >= T * D8) return;
+    const int64_t t = i / D8, rem = i - t * D8, c = rem / N8, d8 = rem - c * N8;
+    const float sc = 2.0f * sigm(inj[t * HC + c] / (float) HC);
+    const uint4 ru = *reinterpret_cast<const uint4*>(R + i * 8);
+    const uint4 bu = __ldcs(reinterpret_cast<const uint4*>(bo + t * N + d8 * 8));
+    const uint32_t rw[4] = {ru.x, ru.y, ru.z, ru.w};
+    const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
+    uint32_t o[4] = {0u, 0u, 0u, 0u};
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float rv_e = bfv((uint16_t) (rw[e >> 1] >> ((e & 1) * 16)));
+        const float bv_e = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
+        o[e >> 1] |= (uint32_t) bf(fmaf(bv_e, sc, rv_e)) << ((e & 1) * 16);
+    }
+    *reinterpret_cast<uint4*>(R + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
 }
 __global__ void gr_broadcast_kernel(const float* __restrict__ e, uint16_t* __restrict__ R, int64_t T) {
+    constexpr int64_t N8 = N / 8;
+    constexpr int64_t D8 = D / 8;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * D) return;
-    const int64_t t = i / D, d = i % N;
-    R[i] = bf(e[t * N + d]);
+    if (i >= T * D8) return;
+    const int64_t t = i / D8, d8 = (i - t * D8) % N8;
+    const float4 e0 = *reinterpret_cast<const float4*>(e + t * N + d8 * 8);
+    const float4 e1 = *reinterpret_cast<const float4*>(e + t * N + d8 * 8 + 4);
+    const uint32_t w0 = (uint32_t) bf(e0.x) | ((uint32_t) bf(e0.y) << 16);
+    const uint32_t w1 = (uint32_t) bf(e0.z) | ((uint32_t) bf(e0.w) << 16);
+    const uint32_t w2 = (uint32_t) bf(e1.x) | ((uint32_t) bf(e1.y) << 16);
+    const uint32_t w3 = (uint32_t) bf(e1.z) | ((uint32_t) bf(e1.w) << 16);
+    *reinterpret_cast<uint4*>(R + i * 8) = make_uint4(w0, w1, w2, w3);
 }
 }  // namespace
 }  // namespace Q4_NS

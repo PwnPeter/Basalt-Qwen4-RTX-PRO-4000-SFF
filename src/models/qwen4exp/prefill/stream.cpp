@@ -59,6 +59,11 @@ bool Prefill::Run::Chunk::stage(int sl, const StreamEntry& en, size_t bytes, boo
             if (peer_async) m.peer_stage.copy(dst, en.pdev, bytes, m.copy);
             else if (!checked(cudaMemcpyPeerAsync(dst, m.device, en.pdev, remote_device, bytes, m.copy),
                               "peer copy", error)) return false;
+        } else if (en.job <= -2) {
+            const int pre_slot = -(en.job + 2);
+            const uint8_t* src = m.stager->wait_prefetch(pre_slot);
+            if (!checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload", error)) return false;
+            if (!checked(m.stager->issued_prefetch(pre_slot, m.copy), "prefetch buffer release", error)) return false;
         } else {
             const uint8_t* src = en.job < 0 ? en.blob : m.stager->wait(en.job);
             if (!checked(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, m.copy), "upload", error)) return false;
@@ -134,6 +139,8 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t l = c_le; l <= g.n_layers; ++l) {
             seq_start[(size_t) l] = seq.size();
         }
+        m.ahead_pre_layer = -1;
+        m.stager->finish_prefetch();
         m.stager->start(std::move(js));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;

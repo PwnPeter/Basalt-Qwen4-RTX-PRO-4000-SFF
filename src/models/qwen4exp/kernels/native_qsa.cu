@@ -63,6 +63,16 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
 }
+__global__ void gate_f4(const float4* attn, const float4* __restrict__ q_full, float4* output,
+                        int n_head, int hd4) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= std::size_t(n_head) * hd4) return;
+    const std::size_t head = i / hd4, channel = i % hd4;
+    const float4 raw = q_full[head * 2 * hd4 + hd4 + channel];
+    const float4 a = attn[i];
+    output[i] = make_float4(a.x * (1.0f / (1.0f + expf(-raw.x))), a.y * (1.0f / (1.0f + expf(-raw.y))),
+                            a.z * (1.0f / (1.0f + expf(-raw.z))), a.w * (1.0f / (1.0f + expf(-raw.w))));
+}
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -116,7 +126,18 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
                            int n_head, int head_dim, void* stream) {
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
-    gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    const bool aligned16 = (head_dim & 3) == 0 && (reinterpret_cast<std::uintptr_t>(attn) & 15u) == 0 &&
+                           (reinterpret_cast<std::uintptr_t>(q_full) & 15u) == 0 &&
+                           (reinterpret_cast<std::uintptr_t>(output) & 15u) == 0;
+    if (aligned16) {
+        const int hd4 = head_dim >> 2;
+        const std::size_t count4 = count >> 2;
+        gate_f4<<<unsigned((count4 + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(attn), reinterpret_cast<const float4*>(q_full),
+            reinterpret_cast<float4*>(output), n_head, hd4);
+    } else {
+        gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    }
     check_launch();
 }
 } // namespace basalt::kernels

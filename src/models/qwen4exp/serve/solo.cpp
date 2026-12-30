@@ -76,6 +76,8 @@ bool Engine::solo_enter(int b, int64_t pos) {
     solo_bound_ = view;
     tp_solo_bound_ = tp_view;
     solo_b_ = b;
+    solo_round_t0_ = Clock::time_point{};
+    solo_last_drafter_ = solo_next_drafter_ = choose_solo_drafter();
     return true;
 }
 
@@ -101,9 +103,14 @@ void Engine::warm_solo_graphs() {
 void Engine::warm_dflash2_commit() {
     if (!df_on) return;
     std::string e;
-    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
+    const int s0 = 0, r0 = 0, n1 = 1;
+    const int64_t p0 = 0;
+    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e) ||
+        !dflash2.commit_window(&s0, &r0, &n1, &p0, 1, ver.stream(), e) ||
+        cudaStreamSynchronize(ver.stream()) != cudaSuccess) {
         df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
-        basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
+        basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s",
+                          e.empty() ? cudaGetErrorString(cudaGetLastError()) : e.c_str());
     }
 }
 
@@ -136,7 +143,15 @@ void Engine::solo_leave(std::string& e) {
     solo_b_ = -1;
 }
 
+DrafterKind Engine::choose_solo_drafter() {
+    if (!auto_drafter) return (df_on || dm_on) ? DrafterKind::Block : DrafterKind::Mtp;
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    return slot_arbiter(sess).choose(1, o.reproducible, &conc_arbiter_, solo_pos_);
+}
+
 Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+    solo_win_t0_ = Clock::now();
+    solo_is_reading_ = r.sampling == nullptr;
     const int b = slot.slot();
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
@@ -168,7 +183,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     } else if (solo_bound_ != &ss && solo_bound_ != &rview(b)) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
-    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(), e)) return {Status::Error, e};
+    if (!finish_loan_return(loan_return_must_wait(loan_return_.residency_pending, !loan_return_.failed.empty(),
+                                                  ver.loan_cpu_misses()),
+                            e))
+        return {Status::Error, e};
     basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
     sp.n_drawn = 0;
@@ -224,9 +242,16 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     solo_early_err_.clear();
     // A rejected suffix longer than a draft block can wrap the drafter's context ring.
     // In that case wait for acceptance and commit only the kept rows.
-    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block;
-    if ((early_df || dm_on) && ver.df_taps_event() != nullptr) {
-        const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
+    const DrafterKind mode_hint = choose_solo_drafter();
+    const int tap_sess = solo_b_ >= 0 ? solo_b_ : 0;
+    const bool has_deferred =
+        (df_on && dflash2.deferred_count(tap_sess) > 0) || (dm_on && dmtp.deferred_count(tap_sess) > 0);
+    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block &&
+                          (!auto_drafter || (is_block_drafter(mode_hint) && !has_deferred));
+    const bool early_dm = dm_on && !ver.tail_active() && r.n_tokens <= dmtp.config().block &&
+                          (!auto_drafter || (is_block_drafter(mode_hint) && !has_deferred));
+    if ((early_df || early_dm) && ver.df_taps_event() != nullptr) {
+        const int sess = tap_sess, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
             solo_early_ = df_on ? dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_)
@@ -267,17 +292,56 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
-    if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    if (solo_T_ > 1 && solo_own_) {
+        if (auto_drafter && solo_last_drafter_ == DrafterKind::Mtp)
+            solo_mtp_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+        else
+            solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    }
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
-    // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
-                                                 multi_gpu ? df_tap_dev[0] : nullptr))
-        return {Status::Error, e};
-    if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    if (auto_drafter) {
+        const Clock::time_point now = Clock::now();
+        const Clock::time_point ref = solo_round_t0_ != Clock::time_point{} ? solo_round_t0_ : solo_win_t0_;
+        const double round_ms = ref != Clock::time_point{} ? std::chrono::duration<double, std::milli>(now - ref).count() : 0.0;
+        solo_round_t0_ = now;
+        SlotArbiter& arb = slot_arbiter(sess);
+        if (!solo_is_reading_) {
+            arb.observe_tokens(solo_out, keep);
+            arb.observe_round(solo_last_drafter_, keep, solo_own_ ? (solo_T_ - 1) : 0, round_ms, o.reproducible, solo_T_);
+        }
+        solo_next_drafter_ = choose_solo_drafter();
+        const bool defer_block = solo_next_drafter_ == DrafterKind::Mtp && !solo_is_reading_;
+        if (df_on && !solo_early_) {
+            const uint16_t* taps = multi_gpu ? df_tap_dev[0] : nullptr;
+            if (defer_block) {
+                if (!dflash2.defer_taps(sess, 0, keep, solo_pos_, ver.stream(), e, taps)) return {Status::Error, e};
+            } else {
+                if (!dflash2.flush_deferred(sess, ver.stream(), e) ||
+                    !dflash2.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e, taps))
+                    return {Status::Error, e};
+            }
+        }
+        if (dm_on && !solo_early_) {
+            if (defer_block) {
+                if (!dmtp.defer_taps(sess, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+            } else {
+                if (!dmtp.flush_deferred(sess, ver.stream(), e) ||
+                    !dmtp.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e))
+                    return {Status::Error, e};
+            }
+        }
+    } else {
+        // the block drafter's context takes every window's kept rows, drafted after or not
+        if (df_on && !solo_early_ && !dflash2.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e,
+                                                     multi_gpu ? df_tap_dev[0] : nullptr))
+            return {Status::Error, e};
+        if (dm_on && !solo_early_ && !dmtp.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    }
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
 }
@@ -287,18 +351,59 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     (void) n;
     std::string e;
     solo_n_ = 0;
+    if (auto_drafter) {
+        const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+        if (solo_kept_ > 0 && anchor != solo_out[solo_kept_ - 1]) {
+            slot_arbiter(sess).observe_tokens(&anchor, 1);
+            solo_next_drafter_ = choose_solo_drafter();
+        }
+        const DrafterKind mode = solo_next_drafter_;
+        solo_last_drafter_ = mode;
+        if (mode == DrafterKind::Mtp) {
+            clear_solo_proposal();
+            return solo_draft_mtp(anchor, pos);
+        }
+        if (mode == DrafterKind::Dflash2 && df_on) {
+            if (!dflash2.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
+            return solo_draft_block(anchor, pos);
+        }
+        if (dm_on) {
+            if (!dmtp.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
+            return solo_draft_dmtp(anchor, pos);
+        }
+        if (df_on) {
+            if (!dflash2.flush_deferred(sess, ver.stream(), e)) return {Status::Error, e};
+            return solo_draft_block(anchor, pos);
+        }
+    }
     if (dm_on) return solo_draft_dmtp(anchor, pos);
     if (df_on) return solo_draft_block(anchor, pos);
     if (!mtp_on) return {Status::NotImplemented, "this model has no drafter"};
+    return solo_draft_mtp(anchor, pos);
+}
+
+Result Engine::solo_draft_mtp(int32_t anchor, int64_t pos) {
+    std::string e;
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
     // the drafts' n-gram rows are asked for by the tokens before them: a prompt read leaves the drafter on the main session,
     // whose last tokens are not this conversation's
     mtp.set_ple_session(solo_bound_ ? solo_bound_ : &ss);
-    mtp.set_cum_th(solo_cum_.th());
-    mtp.set_host_th(solo_cum_.th());
-    if (solo_rule_on_) {
+    const float cum_th = auto_drafter ? solo_mtp_cum_.th() : solo_cum_.th();
+    mtp.set_cum_th(cum_th);
+    mtp.set_host_th(cum_th);
+    mtp.set_draft_cap(0);
+    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    if (auto_drafter && mtp.can_defer()) {
+        const int sid = mtp_store_for_slot(sess);
+        if (mtp.kept_end(sid) >= 0) {
+            if (mtp.kept_end(sid) != solo_pos_) mtp.drop_rows(sid);
+            else if (!mtp.flush(sid, e)) return {Status::Error, e};
+        }
+        if (batch_spec && !mtp.use_store(sid, e)) return {Status::Error, e};
+    }
+    if (solo_rule_on_ && !auto_drafter) {
         // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
         // window's rows (timed from window start to window start, a window's drafts would price the one before it)
         const auto now = std::chrono::steady_clock::now();
@@ -376,10 +481,21 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
+    // Keep MTP's deferred row buffer warm asynchronously on mtp.cs_ while DFlash-2 runs on ver.stream().
+    bool mtp_deferred = false;
+    if (auto_drafter && mtp_on && mtp.can_defer() && solo_kept_ > 0) {
+        solo_out[solo_kept_ - 1] = anchor;
+        const int sid = mtp_store_for_slot(sess);
+        if (!mtp.defer_rows(sid, ver.final_R_all(), solo_out, solo_kept_, solo_pos_, e)) return {Status::Error, e};
+        mtp_deferred = true;
+    }
+    rank_ahead();   // hide adaptive tier ranking behind the in-flight GPU block drafter
     if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+        if (mtp_deferred) (void) mtp.idle(e);
         clear_solo_proposal();
         return {Status::Error, e};
     }
+    if (mtp_deferred && !mtp.idle(e)) return {Status::Error, e};
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
         solo_drawn_slot_ = sess;
@@ -399,7 +515,16 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const int a = solo_kept_ - 1;
     solo_out[a] = anchor;
+    if (auto_drafter && mtp.can_defer()) {
+        const int sid = mtp_store_for_slot(sess);
+        if (mtp.kept_end(sid) >= 0) {
+            if (mtp.kept_end(sid) != solo_pos_) mtp.drop_rows(sid);
+            else if (!mtp.flush(sid, e)) return {Status::Error, e};
+        }
+        if (batch_spec && !mtp.use_store(sid, e)) return {Status::Error, e};
+    }
     mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
+    if (auto_drafter) mtp.set_draft_cap(1);
     auto* state = solo_bound_ ? solo_bound_ : &ss;
     // A prompt read may have restored the main session. Use the verifier's slot history for the anchor.
     const bool issue = state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct;
@@ -414,12 +539,14 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e);
     mtp.set_launch_hook(nullptr);
     mtp.set_async(false);
+    if (auto_drafter) mtp.set_draft_cap(0);
     if (!drafted) return {Status::Error, e};
     if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
     const cudaStream_t s = ver.stream();
     cudaEvent_t done = mtp.done_event();
     if (done) cudaStreamWaitEvent(s, done, 0);   // the block reads the MTP's outputs
     if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
+    rank_ahead();   // hide adaptive tier ranking behind the in-flight GPU block drafter
     // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
     if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
         int32_t ids[basalt::core::kMtpChainMax]{};

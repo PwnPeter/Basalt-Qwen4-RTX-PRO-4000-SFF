@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "batch_ple_policy.hpp"
 #include "batch_tables.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -158,10 +159,15 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     for (int sg = S; sg < std::min(Rb, segf_cap_); ++sg) { h_segf_[sg] = SegRow{}; h_segf_[sg].j = 1; }   // no segment: its blocks exit
     ple_defer_n_ = 0;
     if (do_ple && Rb > R) std::fill(h_ple_ + (size_t) R * (size_t) g.n_embd, h_ple_ + (size_t) Rb * (size_t) g.n_embd, 0.0f);
-    if (do_ple && ar_on() && lb_ == 0) {   // gathered once the graph is launched (run_slot_segs)
+    const BatchPleSchedule ple_sched = batch_ple_schedule(do_ple, ar_on(), lb_);
+    if (ple_sched == BatchPleSchedule::DeferPostLaunch || ple_sched == BatchPleSchedule::DeferAtLayer0) {
+        // Issue async NVMe PLE prefetch immediately so reads overlap with staging, graph launch, and Layer 0.
+        ss_->ple.table->prefetch_batch(ple_rows, (size_t) R);
         ple_defer_keys_.assign(ple_rows, ple_rows + (size_t) R * PLE_N_HEADS);
         ple_defer_n_ = (size_t) R;
-    } else if (do_ple && !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err)) return false;
+    } else if (ple_sched == BatchPleSchedule::SyncBeforeLaunch &&
+               !ss_->ple.table->gather_batch(ple_rows, (size_t) R, h_ple_, err))
+        return false;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -297,19 +303,28 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     } fold_end{fold_ != nullptr ? this : nullptr};
     if (fold_ != nullptr) fold_launched(rows, S);
     (void) cudaStreamQuery(cs_);
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
-    if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
-        const size_t n = ple_defer_n_;
-        ple_defer_n_ = 0;
-        if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
-            ar_handoff();   // the window runs on stale rows and is discarded with the error
-            (void) cudaStreamSynchronize(cs_);
-            return false;
+    const int64_t tap_fire_k = steps > 0 ? std::clamp<int64_t>(df_taps_fire_layer(R) - lb_, 0, steps - 1) : 0;
+    if (ar_on()) {
+        if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
+            const size_t n = ple_defer_n_;
+            ple_defer_n_ = 0;
+            if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+                ar_handoff();   // the window runs on stale rows and is discarded with the error
+                (void) cudaStreamSynchronize(cs_);
+                return false;
+            }
+        }
+        ar_handoff();
+        if (on_taps) {
+            on_taps();
+            on_taps = nullptr;
         }
     }
-    if (ar_on()) ar_handoff();
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = lb_ + k;
         const uint32_t want = (uint32_t) (k + 1);
@@ -362,9 +377,32 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             *(volatile uint32_t*) h_flagA_ = want;
             raise_flag(h_flagB_, want);
         }
+        // Mirror solo execution.cpp: collect prefetched batch PLE rows at Layer 0 after publishing Layer 0's expert
+        // plan (`flagA`/`flagB`) and before raising `*flag = 1`, which gates Layer 1's `copy_from_mapped(ple_, m_ple_)`.
+        if (k == 0 && ple_defer_n_ > 0) {
+            const size_t pn = ple_defer_n_;
+            ple_defer_n_ = 0;
+            const Clock::time_point tp = Clock::now();
+            if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), pn, h_ple_, err)) {
+                (void) release_gpu_waits(5000);
+                (void) peer_released();
+                return false;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            basalt::platform::store_fence();
+            ms_host += ms_since(tp);
+        }
         *flag = want;
+        if (on_taps && k >= tap_fire_k) {
+            on_taps();
+            on_taps = nullptr;
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+    }
+    if (on_taps) {
+        on_taps();
+        on_taps = nullptr;
     }
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)

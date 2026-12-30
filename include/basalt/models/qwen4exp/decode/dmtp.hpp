@@ -19,6 +19,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/deferred_tap_ring.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -94,7 +95,16 @@ public:
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
-    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                const uint16_t* taps_override = nullptr);
+    /// Zero-tax deferred tap buffering while native MTP runs under `--drafter auto`.
+    bool defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Flushes all buffered deferred tap rows for session `sess` into its K/V rings on transition `MTP -> DMTP`.
+    bool flush_deferred(int sess, cudaStream_t s, std::string& err);
+    /// Discards any buffered deferred taps for session `sess`.
+    void drop_deferred(int sess);
+    /// Number of tap rows currently buffered in session `sess`'s deferred ring.
+    int deferred_count(int sess) const;
     /// Lane 0's commit on an auxiliary stream behind `after`, joined back onto `s`.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
@@ -155,7 +165,8 @@ private:
     void gemm(kernels::wgemm::Format fmt, const Mat* w, const int64_t* rows, float* const* y, int n, int64_t K,
               const void* act, int T, const kernels::wgemm::Workspace& ws, cudaStream_t s) const;
     /// One read of the streams: the normed rows xhat_, the low-rank gate, the mixed rows mixed_.
-    void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0 = 0);
+    /// When `xhat_ready` is true, `xhat_` was already fused in registers by the preceding `dmtp_hc_combine_inj_norm`.
+    void mix(const Mixer& m, const Mat& inject, int T, cudaStream_t s, float* out, int row0 = 0, bool xhat_ready = false);
     /// The block's launch sequence, conditioner to selector (the draft graph's body, capture or replay).
     void block_seq(int sess, const float* emb, const float* h_mtp, cudaStream_t s);
     /// Captures session `sess`'s draft graph on the drafter's own stream.  `staged`: the serving round (the tokens'
@@ -182,6 +193,11 @@ private:
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    struct DeferredTapBuf {
+        uint16_t* buf = nullptr;
+        DeferredTapRingMeta meta;
+    };
+    std::vector<DeferredTapBuf> deferred_;   // [session] circular tap buffer while MTP runs under --drafter auto
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {

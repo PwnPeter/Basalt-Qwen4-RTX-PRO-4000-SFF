@@ -701,11 +701,27 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (tid == 0) spin_ge(&c[C_REC], R_HV);
             cbar();
             float* hist = const_cast<float*>(P.ra.state) + (size_t) S * P.ra.h_v * S;
-            for (int ch = wi * CT + tid; ch < P.ra.C; ch += nw * CT) {
-                const float h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
-                hist[ch * 3] = h1;
-                hist[ch * 3 + 1] = h2;
-                hist[ch * 3 + 2] = P.ra.qkv[ch];
+            // Vectorized 4-channel shift (12 floats = 3x float4) when 16B aligned; scalar fallback otherwise.
+            if ((P.ra.C & 3) == 0 && (((uintptr_t) hist | (uintptr_t) P.ra.qkv) & 15u) == 0) {
+                const int c4 = P.ra.C >> 2;
+                for (int g4 = wi * CT + tid; g4 < c4; g4 += nw * CT) {
+                    const int ch = g4 << 2;
+                    float* hp = hist + ch * 3;
+                    const float4 h0 = ldca_f4(hp);
+                    const float4 h1 = ldca_f4(hp + 4);
+                    const float4 h2 = ldca_f4(hp + 8);
+                    const float4 q = ldca_f4(P.ra.qkv + ch);
+                    *reinterpret_cast<float4*>(hp) = make_float4(h0.y, h0.z, q.x, h1.x);
+                    *reinterpret_cast<float4*>(hp + 4) = make_float4(h1.y, q.y, h1.w, h2.x);
+                    *reinterpret_cast<float4*>(hp + 8) = make_float4(q.z, h2.z, h2.w, q.w);
+                }
+            } else {
+                for (int ch = wi * CT + tid; ch < P.ra.C; ch += nw * CT) {
+                    const float h1 = ldca_f32(hist + ch * 3 + 1), h2 = ldca_f32(hist + ch * 3 + 2);
+                    hist[ch * 3] = h1;
+                    hist[ch * 3 + 1] = h2;
+                    hist[ch * 3 + 2] = ldca_f32(P.ra.qkv + ch);
+                }
             }
         }
     }

@@ -350,6 +350,13 @@ __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, in
     }
 }
 
+// Coherent L1/L2 global load for PDL-dependent QKV/indexer projections: prevents ptxas from hoisting above pdl_wait().
+__device__ __forceinline__ float qsa_ldca_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
 template <bool TAB, bool KV8>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
@@ -361,13 +368,14 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         const int t = b / n_kv, h = b % n_kv;
         const long long pos = (long long) __ldg(a.steps + (size_t) t * kStepCount + kStepPos);
         float* kp = a.kcur + ((size_t) t * n_kv + h) * HD;
-        const float x = kp[d];
+        const float x = qsa_ldca_f32(kp + d);
         const float scale = norm_scale256(x, d, HD, a.eps, sums);
+        pdl_launch_dependents();
         row[d] = scale * x * a.k_norm[d];
         __syncthreads();
         rope_row<TAB>(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
         const float y = row[d];
-        const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
+        const float v = qsa_ldca_f32(a.vcur + ((size_t) t * n_kv + h) * HD + d);
         if (a.k_q80 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
@@ -438,7 +446,7 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
     const int d = threadIdx.x;
     pdl_launch_dependents();
     if (b < n * n_head) {
-        const float x = a.q_full[(size_t) b * 2 * HD + d];
+        const float x = qsa_ldca_f32(a.q_full + (size_t) b * 2 * HD + d);
         const float scale = norm_scale256(x, d, HD, a.eps, sums);
         row[d] = scale * x * a.q_norm[d];
         __syncthreads();
@@ -450,7 +458,7 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
     }
     b -= n * n_head;
     float* qp = a.q_idx + (size_t) b * ID;
-    const float x = d < ID ? qp[d] : 0.0f;
+    const float x = d < ID ? qsa_ldca_f32(qp + d) : 0.0f;
     const float scale = norm_scale256(x, d, ID, a.eps, sums);
     if (d < ID) row[d] = scale * x * a.idx_q_norm[d];
     __syncthreads();
@@ -460,6 +468,7 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
 
 template <bool TAB, bool KV8>
 __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n, int n_kv, int page_size, RopeArgs ra) {
+    pdl_wait();
     kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
 // the per-sequence fields of a post call, from a slot
@@ -477,6 +486,7 @@ __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl)
 template <bool TAB, bool KV8>
 __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, QsaSegTable t, int n, int n_kv,
                                                               int page_size, RopeArgs ra) {
+    pdl_wait();
     const int b = blockIdx.x + (a.part == 2 ? n * n_kv : 0);
     if (b < n * n_kv) {
         const int sl = t.rows[b / n_kv].slot;
@@ -499,6 +509,7 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
 
 template <bool TAB>
 __global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, int n_head, int idx_heads, RopeArgs ra) {
+    pdl_wait();
     q_post_dev<TAB>(a, n, n_head, idx_heads, ra, blockIdx.x + (a.part == 2 ? n * n_head : 0));
 }
 
@@ -554,10 +565,11 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
     if (ra.rt.cos != nullptr)
-        kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        launch_pdl(kv_post_kernel<true, true>, dim3(blocks), dim3(THREADS), 0, st, a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     else
-        kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        launch_pdl(kv_post_kernel<false, true>, dim3(blocks), dim3(THREADS), 0, st, a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     check("qsa_dec_kv_post");
 }
 
@@ -572,16 +584,17 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? (unsigned) t.n_seg : 0u);
     if (blocks == 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
     if (ra.rt.cos != nullptr) {
         if (int8)
-            kv_post_seg_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            launch_pdl(kv_post_seg_kernel<true, true>, dim3(blocks), dim3(THREADS), 0, st, a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
         else
-            kv_post_seg_kernel<true, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            launch_pdl(kv_post_seg_kernel<true, false>, dim3(blocks), dim3(THREADS), 0, st, a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
     } else {
         if (int8)
-            kv_post_seg_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            launch_pdl(kv_post_seg_kernel<false, true>, dim3(blocks), dim3(THREADS), 0, st, a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
         else
-            kv_post_seg_kernel<false, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
+            launch_pdl(kv_post_seg_kernel<false, false>, dim3(blocks), dim3(THREADS), 0, st, a, t, n, (int) s.n_head_kv, (int) s.page_size, ra);
     }
     check("qsa_dec_kv_post_seg");
 }
@@ -595,10 +608,11 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
     const RopeArgs ra = rope_args(scaling);
     const unsigned blocks = (unsigned) (n * ((a.part != 2 ? s.n_head : 0) + (a.q_idx != nullptr && a.part != 1 ? s.idx_n_head : 0)));
     if (blocks == 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
     if (ra.rt.cos != nullptr)
-        q_post_kernel<true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
+        launch_pdl(q_post_kernel<true>, dim3(blocks), dim3(THREADS), 0, st, a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     else
-        q_post_kernel<false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
+        launch_pdl(q_post_kernel<false>, dim3(blocks), dim3(THREADS), 0, st, a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     check("qsa_dec_q_post");
 }
 

@@ -188,6 +188,19 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
 }
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
+// Coherent L1/L2 global loads for PDL-dependent producer activations: asm volatile prevents Blackwell ptxas
+// from hoisting these loads above pdl_wait() or emitting non-coherent LDG.CONSTANT instructions.
+__device__ __forceinline__ float ldca_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ float4 ldca_f4(const float* p) {
+    float4 v;
+    asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
 // the combine's operations as its fast-math build emits them (flush-to-zero, each rounded)
 __device__ __forceinline__ float cb_mul(float a, float b) { float d; asm("mul.rn.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
 __device__ __forceinline__ float cb_fma(float a, float b, float c) { float d; asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
@@ -196,29 +209,29 @@ __device__ __forceinline__ float cb_add(float a, float b) { float d; asm("add.rn
 // (CB: a one-token read, the only one the combine is left to; a wider read's code carries no combine)
 template <bool CB>
 __device__ __forceinline__ float bo_at(const HcFusedArgs& a, int k, int e) {
-    if (!CB || a.c_parts == nullptr) return a.bo_prev[(size_t) k * N + e];
+    if (!CB || a.c_parts == nullptr) return ldca_f32(a.bo_prev + (size_t) k * N + e);
     const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
     const float* w = a.c_w + k * a.c_k;
-    float s = cb_mul(p[0], w[0]);
-    for (int j = 1; j < a.c_k; ++j) s = cb_fma(p[(size_t) j * N], w[j], s);
-    if (a.c_shared != nullptr) s = cb_add(s, a.c_shared[(size_t) k * N + e]);
+    float s = cb_mul(ldca_f32(p), ldca_f32(w));
+    for (int j = 1; j < a.c_k; ++j) s = cb_fma(ldca_f32(p + (size_t) j * N), ldca_f32(w + j), s);
+    if (a.c_shared != nullptr) s = cb_add(s, ldca_f32(a.c_shared + (size_t) k * N + e));
     return s;
 }
 template <bool CB>
 __device__ __forceinline__ float4 bo_at4(const HcFusedArgs& a, int k, int e) {
-    if (!CB || a.c_parts == nullptr) return *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * N + e);
+    if (!CB || a.c_parts == nullptr) return ldca_f4(a.bo_prev + (size_t) k * N + e);
     const float* p = a.c_parts + (size_t) k * a.c_k * N + e;
     const float* w = a.c_w + k * a.c_k;
-    float4 v = *reinterpret_cast<const float4*>(p);
-    float w0 = w[0];
+    float4 v = ldca_f4(p);
+    float w0 = ldca_f32(w);
     float4 s = make_float4(cb_mul(v.x, w0), cb_mul(v.y, w0), cb_mul(v.z, w0), cb_mul(v.w, w0));
     for (int j = 1; j < a.c_k; ++j) {
-        v = *reinterpret_cast<const float4*>(p + (size_t) j * N);
-        const float wj = w[j];
+        v = ldca_f4(p + (size_t) j * N);
+        const float wj = ldca_f32(w + j);
         s = make_float4(cb_fma(v.x, wj, s.x), cb_fma(v.y, wj, s.y), cb_fma(v.z, wj, s.z), cb_fma(v.w, wj, s.w));
     }
     if (a.c_shared != nullptr) {
-        v = *reinterpret_cast<const float4*>(a.c_shared + (size_t) k * N + e);
+        v = ldca_f4(a.c_shared + (size_t) k * N + e);
         s = make_float4(cb_add(s.x, v.x), cb_add(s.y, v.y), cb_add(s.z, v.z), cb_add(s.w, v.w));
     }
     return s;
@@ -316,7 +329,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
     float4 r[T][NV], bb[T][NV], g[NV];
     float ip[T];   // every token's gate input first: no load waits inside the token loop
 #pragma unroll
-    for (int k = 0; k < T; ++k) ip[k] = a.apply ? a.inj_prev[k * HC + c] : 0.0f;
+    for (int k = 0; k < T; ++k) ip[k] = a.apply ? ldca_f32(a.inj_prev + k * HC + c) : 0.0f;
 #pragma unroll
     for (int j = 0; j < NV; ++j) {
         const int e = 4 * (tid + THREADS * j);
@@ -324,7 +337,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
         g[j] = in ? *reinterpret_cast<const float4*>(a.w_norm + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
         for (int k = 0; k < T; ++k) {
-            r[k][j] = in ? *reinterpret_cast<const float4*>(a.R + (size_t) k * D + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
+            r[k][j] = in ? ldca_f4(a.R + (size_t) k * D + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
             bb[k][j] = in && a.apply ? bo_at4<T == 1>(a, k, (hs & 1) * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }

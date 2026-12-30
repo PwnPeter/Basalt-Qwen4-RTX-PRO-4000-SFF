@@ -79,6 +79,7 @@ struct Routes {
     int16_t first[kMaxWindowEntries], next[kMaxWindowEntries], rows[kMaxWindowEntries];
 
     void build(ExpertDispatch& d, const int32_t* ids, int n) {
+        if (n <= 0 || n > kMaxWindowEntries) return;
         int16_t tail[kMaxWindowEntries];
         for (int i = 0; i < n; ++i) {
             const int32_t e = ids[i];
@@ -96,14 +97,16 @@ struct Routes {
             tail[q] = (int16_t) i;
             ++rows[q];
         }
-        // Only file misses consume read-ahead slots. A resident CPU copy needs no OS read.
+        // Only file misses consume read-ahead slots, and suppress MADV_WILLNEED when --ram-reserve-mib exceeds default.
+        const bool allow_advise =
+            d.src != nullptr && basalt::platform::ram_reserve() <= basalt::platform::kDefaultRamReserveBytes;
         int32_t want[128];
         int m = 0;
         for (int q = 0; q < count; ++q) {
             const int32_t e = ids[first[q]];
             if (e < 0 || e >= d.n_expert) continue;
             d.job_of[(size_t) e] = -1;
-            if (m == 128 || (d.host_res && d.host_res[d.layers * d.n_expert + e] >= 0) ||
+            if (!allow_advise || m == 128 || (d.host_res && d.host_res[d.layers * d.n_expert + e] >= 0) ||
                 (d.peer && d.peer->has(d.layers, e))) continue;
             int fd;
             uint64_t off;
@@ -164,7 +167,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     Routes routes;
-    routes.build(d, ids, (int) n);
+    if (n <= kMaxWindowEntries) routes.build(d, ids, (int) n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;

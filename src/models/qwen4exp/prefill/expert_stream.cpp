@@ -36,12 +36,19 @@ bool Prefill::Run::Chunk::Experts::Group::start_staging() {
     // the unpinned ones are copied to pinned buffers by the stager's threads, in this order
     job_of.assign(order.size(), -1);
     if (!stream_all) {
+        const bool have_ahead = ahead_n > 0 && m.ahead_layer[l & 1] == l;
+        const bool have_pre = m.ahead_pre_layer == l && (int64_t) m.ahead_pre_job.size() == m.g->n_expert;
         std::vector<Stager::Job> js;
         for (size_t j = 0; j < order.size(); ++j) {
             const int32_t e = order[j];
             if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+            if (have_ahead && m.ahead_slot[l & 1][(size_t) e] >= 0) continue;   // already copied ahead into GPU slot (L2 SSD or pinned)
             if (other_card(e) != nullptr) continue;
             if (m.src->pinned(l, e)) continue;
+            if (have_pre && m.ahead_pre_job[(size_t) e] >= 0) {
+                job_of[j] = -(2 + m.ahead_pre_job[(size_t) e]);   // already reading/ready in lookahead prefetch lane
+                continue;
+            }
             job_of[j] = (int) js.size();
             const uint8_t* b = m.src->blob(l, e);
             if (!b) { err = "prefill: expert source has no blob"; return false; }
@@ -71,7 +78,7 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const size_t ebytes = (size_t) lay.blob_size(l, e);
     const int job = via || pinned ? -1 : job_of[j];
     if (!experts.chunk.stage(sl, {(int32_t) l, e, b, job, via}, ebytes, false, err)) return false;
-    if (job < 0) ++owner.stats_.experts_dma;
+    if (job == -1) ++owner.stats_.experts_dma;
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);
     ++owner.stats_.experts_streamed;

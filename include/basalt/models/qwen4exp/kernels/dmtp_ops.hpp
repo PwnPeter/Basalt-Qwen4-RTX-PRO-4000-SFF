@@ -22,6 +22,10 @@ void dmtp_hc_combine(float* x, const float* y, const float* xhat, const uint16_t
                      float clamp_abs, void* stream);
 /// dmtp_hc_combine with the inject products already formed: inj [T][hc] holds B . xhat[t] (a gemm's output).
 void dmtp_hc_combine_inj(float* x, const float* y, const float* inj, int T, int hc, int64_t N, float clamp_abs, void* stream);
+/// Fuses `dmtp_hc_combine_inj(x, y, inj, ...)` and the next sublayer's `dmtp_hc_norm(x, gamma, eps, ..., xhat)` into
+/// one pass over `x`: updates `x` in place and writes normalized `xhat` directly from registers (exact FP32 parity).
+void dmtp_hc_combine_inj_norm(float* x, const float* y, const float* inj, const float* gamma, float eps, int T, int hc,
+                              int64_t N, float clamp_abs, float* xhat, void* stream);
 /// out[c] = h[c] * rsqrt(mean(h^2) + eps) * gamma[c]  (the conditioner's plain RMSNorm, gamma [N] not zero-centered).
 void dmtp_conditioner_norm(const float* h, const float* gamma, float eps, int64_t N, float* out, void* stream);
 

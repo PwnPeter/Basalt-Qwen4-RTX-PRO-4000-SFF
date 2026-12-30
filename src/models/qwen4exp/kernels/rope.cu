@@ -104,7 +104,14 @@ __global__ void rope_neox_kernel(const float* __restrict__ x, float* __restrict_
     const float* xr = x + r * head_dim;
     float* orow = out + r * head_dim;
 
-    for (int d = n_rot; d < head_dim; ++d) orow[d] = xr[d];      // the PARTIAL rotation's untouched tail
+    if (((head_dim | n_rot) & 3) == 0 && (reinterpret_cast<uintptr_t>(xr) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(orow) & 15u) == 0) {
+        const float4* xr4 = reinterpret_cast<const float4*>(xr);
+        float4* or4 = reinterpret_cast<float4*>(orow);
+        for (int d4 = n_rot >> 2; d4 < (head_dim >> 2); ++d4) or4[d4] = xr4[d4];
+    } else {
+        for (int d = n_rot; d < head_dim; ++d) orow[d] = xr[d];   // the PARTIAL rotation's untouched tail
+    }
     for (int i = 0; i < half; ++i) {
         const size_t toff = (size_t) mrope_pos(mtab, pos[r], i) * half;   // the image path's per-pair position
         // THE PAIRING AND THE SIGNS COME FROM `rope_neox_pair`, shared with the indexer's pooling kernel.

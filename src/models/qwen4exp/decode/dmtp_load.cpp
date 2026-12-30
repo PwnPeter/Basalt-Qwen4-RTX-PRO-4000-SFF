@@ -488,6 +488,7 @@ bool DmtpDrafter::load(const FileRange& section, const FileRange& vocab, const J
     // the rings: sliding layers a window and a block past it, so a block's own cells never cover a position the window
     // still reads; full-attention layers the whole context
     rings_.assign((size_t) sessions, std::vector<Ring>((size_t) c_.layers));
+    deferred_.assign((size_t) sessions, DeferredTapBuf{});
     for (auto& rs : rings_)
         for (int l = 0; l < c_.layers; ++l) {
             Ring& r = rs[(size_t) l];

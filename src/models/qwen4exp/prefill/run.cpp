@@ -78,6 +78,13 @@ bool Prefill::Run::execute() {
         return false;
     }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
+    // Launch Chunk-0 PLE gather immediately so SSD n-gram reads overlap with mmq::iota, cuBLAS warm-up,
+    // step-table fill, embedding gather, gr_broadcast, and Layer 0 before ple_land() joins at Layer 1.
+    if (ple_on && n > 0 && !ple_next.valid()) {
+        ple_next = std::async(std::launch::async, [this] {
+            return ple_gather(0, ple_buf, ple_next_err);
+        });
+    }
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);
@@ -87,7 +94,7 @@ bool Prefill::Run::execute() {
     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
     // that the start did not warm (a chunk's short last sub-batch) are warmed here, on this thread: a warm-up running
     // beside the prompt path's own launches can stall the driver's submission path; none during a beside read
-    if (ple_batch && !owner.beside_) {
+    if (ple_batch && !owner.beside_ && n > chunk_len(0)) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
         for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
@@ -153,7 +160,9 @@ bool Prefill::Run::Chunk::execute() {
     if (!grouped || grouped_last) ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
-    m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+    m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = m.ahead_pre_layer = -1;
+    m.ahead_l2_layer = -1;
+    if (m.ahead_stager) m.ahead_stager->finish();
     for (int64_t l = c_lb; l < c_le; ++l) {
         // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
         // chunk loop's drain ran before any of them.
@@ -168,7 +177,8 @@ bool Prefill::Run::Chunk::execute() {
                 const char* v = std::getenv("BASALT_PREFILL_CHECKPOINT");
                 return v != nullptr && std::string(v) == "layers";
             }();
-            if (per_layer || l == LB) {
+            const bool need_first = l == LB && !m.first_layer_checked;
+            if (per_layer || need_first) {
                 char what[96];
                 if (per_layer)
                     std::snprintf(what, sizeof what, "a prompt layer (layer %lld) of the first chunk", (long long) l);
@@ -178,6 +188,7 @@ bool Prefill::Run::Chunk::execute() {
                 // process - the server restarts it on the next request, as after any error exit.  Beside the windows
                 // only this run's stream is waited for: the device refuses a wait while another thread captures a graph
                 if (!core::cuda_checkpoint(what, owner.beside_ ? m.cs : nullptr)) core::end_engine(1);
+                if (need_first) m.first_layer_checked = true;
             }
         }
     }

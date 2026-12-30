@@ -389,9 +389,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
     std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
     if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
-    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
-    const bool rows_first = ar_on() && tp_sync_ == nullptr;
-    if (on_taps && !rows_first) on_taps();
+    // On TP zero-doorbell graphs, ar_handoff() already fired above; on single-GPU zero-doorbell graphs, run on_taps()
+    // right after ar_handoff(); on doorbell graphs (!ar_on()), defer on_taps() until serve_poll() passes tap_fire_k
+    // so early commits never collide with the host ring-service loop and overlap cleanly with Layers (max_tap+1)..39 + head.
+    if (on_taps && ar_on() && tp_sync_ != nullptr) {
+        on_taps();
+        on_taps = nullptr;
+    }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -403,6 +407,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
+    fl_.taps_hook = nullptr;
+    fl_.tap_fire_k = -1;
     if (ar_on()) {
         if (tp_sync_ == nullptr) {
             if (do_ple) {
@@ -418,12 +424,17 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             if (on_taps) on_taps();
         }
     } else {
-    // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
-    const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
-    if (ple_early) {
-        ple_async_start(ss.ple.table, ple_rows, (size_t) T);
-    }
-    fl_.ple_early = ple_early;
+        if (on_taps) {
+            const int64_t steps = le_ - lb_;
+            fl_.tap_fire_k = std::clamp<int64_t>(df_taps_fire_layer(T) - lb_, 0, std::max<int64_t>(0, steps - 1));
+            fl_.taps_hook = std::move(on_taps);
+        }
+        // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
+        const bool ple_early = (ple_side_[ar_off_ ? 1 : 0][T] || lb_ == 1) && do_ple;
+        if (ple_early) {
+            ple_async_start(ss.ple.table, ple_rows, (size_t) T);
+        }
+        fl_.ple_early = ple_early;
     }
     return true;
 }
@@ -466,6 +477,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
+                    fl_.taps_hook = nullptr;
                     const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -474,6 +486,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 }
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
+                fl_.taps_hook = nullptr;
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
                 const cudaError_t release_status = release_gpu_waits(5000);
@@ -519,6 +532,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         if (k == 0 && do_ple && !ple_early) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                fl_.taps_hook = nullptr;
                 release_gpu_waits(5000);
                 (void) peer_released();
                 return -1;
@@ -528,6 +542,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
+        if (fl_.taps_hook && k >= fl_.tap_fire_k) {
+            auto f = std::exchange(fl_.taps_hook, nullptr);
+            f();
+        }
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -544,6 +562,10 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
         ++fl_.k;
+    }
+    if (fl_.taps_hook) {
+        auto f = std::exchange(fl_.taps_hook, nullptr);
+        f();
     }
     if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr) warm_pool_->idle_stop();
     return 1;

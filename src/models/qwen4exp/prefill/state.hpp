@@ -147,6 +147,9 @@ struct Prefill::Impl {
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies
+    std::unique_ptr<Stager> ahead_stager;    // lazy O_DIRECT 2-layer lookahead stager for file-tier copy_ahead
+    int64_t ahead_l2_layer = -1;             // layer whose file-backed experts are staged in ahead_stager
+    std::vector<int32_t> ahead_l2_job;       // per-expert job index in ahead_stager (-1: not staged)
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
@@ -161,11 +164,14 @@ struct Prefill::Impl {
     std::vector<int32_t> guess_rows;
     std::vector<int32_t> ahead_slot[2];
     int64_t ahead_layer[2] = {-1, -1};
+    std::vector<int32_t> ahead_pre_job;      // lookahead stager prefetch slot [0..kPrefetchSlots) for next layer's unpinned experts
+    int64_t ahead_pre_layer = -1;
     cudaEvent_t ahead_ev = nullptr;          // where on the compute stream the copies ahead may start
     // PLE
     float* ple_emb = nullptr;
     std::vector<float> ple_pageable[2];      // the fallback when no more RAM can be pinned
-    float* ple_emb_host[2] = {};             // pinned, double-buffered: the next chunk's rows are read while this
+    float* ple_emb_host[2] = {};             // pinned, double-buffered: lazily sized to actual chunk length
+    size_t ple_emb_host_cap[2] = {0, 0};     // capacity in rows of ple_emb_host[b]
     cudaEvent_t ple_go = nullptr;            // the compute stream's point the side upload of the rows starts after
     cudaEvent_t ple_copied[2] = {};          // one runs; the event marks that buffer's upload done
     std::vector<uint32_t> ple_rows[2];
@@ -192,6 +198,7 @@ struct Prefill::Impl {
     const int32_t* remote_res = nullptr;
     const core::ExpertCache* remote_cache = nullptr;
     int remote_dev = -1;
+    bool first_layer_checked = false;        // one-time cuda_checkpoint on LB of the first prompt chunk
     PeerStage peer_stage;                    // the asynchronous host-staged copy of those experts
     // 2-GPU Tensor Parallelism (FP32 all-reduce).  Each rank's half of a half-layer's output
     // in FP32 (tp_bo32; shared_expert stages its FP32 rows there and tp_moe_combine32 folds routed experts in place),

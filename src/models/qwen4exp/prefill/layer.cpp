@@ -38,9 +38,9 @@ static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
-    // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
-    // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
-    const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
+    // Keep R, xq/xn16, lo, lq/lo16, mixed_bf/mixed_h, and the hc_down/hc_up weights resident in L2 across
+    // hc_read -> hc_down -> gr_up_mix so intermediates (including R and xq) do not spill through GDDR7.
+    const int64_t bytes_per_tok = D * (bf ? 5 : 4) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
     int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
@@ -354,7 +354,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err), *wun = need(vn, nu.c_str(), err);
             if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
-            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1));
+            const bool tail = half == 0 || !ple_on || (nl > 1 && nl != std::max<int64_t>(c_lb, 1));
             if (tail) {
                 const int next_half = half == 0 ? 1 : 0;
                 bool tapped = false;

@@ -158,6 +158,8 @@ bool Dflash2Drafter::draft_graph(int sess, int32_t anchor, int64_t pos, cudaStre
 bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err,
                            const kernels::CandidateDraw* draw_in) {
     if (!retire_scratch(err)) return false;
+    if (!wait_prompt_commit(s, err)) return false;
+    if (!wait_early_commit(s, err)) return false;
     ++launch_gen_;
     batch_count_ = 0;
     batch_failed_ = false;

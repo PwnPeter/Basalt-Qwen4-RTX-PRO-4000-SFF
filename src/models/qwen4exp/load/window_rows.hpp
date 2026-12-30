@@ -47,6 +47,37 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
     return min_floor;
 }
 
+/// Maximum repeating-series row cap provisioned for a single-card DFlash-2 server's solo lane-0 taps.
+/// Returns 0 when repeating-series widening does not apply so callers keep `window_rows(o)` unchanged.
+inline int dflash2_solo_series_cap(bool serve, bool one_card, int batch, int spec, int64_t k_routed,
+                                   bool suffix_on, bool kv_stream_or_disk) {
+    using namespace basalt::kernels;
+    if (!serve || !one_card || batch > 1 || !suffix_on || kv_stream_or_disk) return 0;
+    if (spec != kGlueMaxT || k_routed <= 0) return 0;
+    const int dm_cap = std::min({(int) kVerifySegMaxT, (int) kVerifyDmMaxRows, (int) (kDmCap / k_routed)});
+    const int target = dm_cap / kGlueMaxT * kGlueMaxT;
+    return target > kGlueMaxT ? target : 0;
+}
+
+/// Solo/single-slot DFlash-2 serving window rows for repeating-series verification: ordinary windows and graphs
+/// remain at `spec` (kGlueMaxT), while spending at most 1/64 of remaining expert-cache room lets `Verifier::series_rows()`
+/// verify 16/24/32-row repeating structures in a single pass without meaningfully displacing VRAM experts.
+template<class WindowBytes>
+inline int solo_series_window_rows(bool serve, bool one_card, int batch, int spec, int64_t k_routed,
+                                   bool dflash2_on, bool suffix_on, bool kv_stream_or_disk,
+                                   int64_t avail_bytes, int current_rows, WindowBytes&& window_b) {
+    using namespace basalt::kernels;
+    if (!dflash2_on || current_rows > kGlueMaxT) return current_rows;
+    const int target = dflash2_solo_series_cap(serve, one_card, batch, spec, k_routed, suffix_on, kv_stream_or_disk);
+    if (target <= current_rows) return current_rows;
+    const int64_t base_b = (int64_t) window_b(current_rows);
+    const int64_t cache_at_base = avail_bytes - base_b;
+    const int64_t budget = cache_at_base > 0 ? cache_at_base / 64 : 0;
+    for (int r = target; r > current_rows; r -= kGlueMaxT)
+        if ((int64_t) window_b(r) - base_b <= budget) return r;
+    return current_rows;
+}
+
 static_assert(basalt::kernels::kMaxBatchSlots <= basalt::kernels::kVerifyHostMaxT,
               "a host-planned window's rows hold one row of every slot");
 

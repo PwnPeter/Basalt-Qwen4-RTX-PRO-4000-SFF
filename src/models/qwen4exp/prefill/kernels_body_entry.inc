@@ -142,11 +142,11 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
     check("gr_mix");
 }
 void gr_write(uint16_t* R, const uint16_t* bo, const float* inj, int64_t T, void* stream) {
-    gr_write_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
+    gr_write_kernel<<<blocks_for(T * (D / 8)), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T);
     check("gr_write");
 }
 void gr_broadcast(const float* e, uint16_t* R, int64_t T, void* stream) {
-    gr_broadcast_kernel<<<blocks_for(T * D), 256, 0, (cudaStream_t) stream>>>(e, R, T);
+    gr_broadcast_kernel<<<blocks_for(T * (D / 8)), 256, 0, (cudaStream_t) stream>>>(e, R, T);
     check("gr_broadcast");
 }
 void r_widen(uint16_t* R, int64_t n, void* stream) {

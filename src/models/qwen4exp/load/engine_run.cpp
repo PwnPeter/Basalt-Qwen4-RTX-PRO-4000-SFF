@@ -93,16 +93,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
         // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)
         const bool has_dmtp = !srcs.dmtp.empty();
+        const bool want_auto = o.drafter.empty() || o.drafter == "auto";
         // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
         // drafters' taps are read there in both; a layer split puts the stack on several cards
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
         const bool dmtp_on = has_dmtp && has_mtp &&
                              o.gpus.mode != basalt::program::GpuMode::Split &&
                              o.gpus.mode != basalt::program::GpuMode::Tensor &&
-                             (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
+                             (o.drafter == "dmtp" || (want_auto && whole_stack));
         // the pack's plain block drafter (one card, beside a peer, TP=2, or across a layer split), or the MTP when --drafter mtp asks for it
         const bool block = !dmtp_on && !srcs.dflash2.empty() &&
-                           (o.drafter == "dflash2" || o.drafter.empty());
+                           (o.drafter == "dflash2" || want_auto);
         if (o.drafter == "dflash2" && !block)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 is unavailable"));
         if (o.drafter == "dmtp") {
@@ -115,9 +116,21 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (dmtp_on) {
             o.dmtp = o.model;
             o.mtp = o.model;   // the DMTP round runs the MTP for T1 beside the block
+            o.drafter_auto = want_auto && o.serve;
+        } else if (block) {
+            o.dflash2 = o.model;
+            // Adaptive --drafter auto (default when both dflash2 and mtp exist): co-load MTP with a compact 4K window
+            // so the 3-gate arbiter can switch losslessly between DFlash-2 and native MTP per slot/concurrency.
+            if (want_auto && has_mtp && o.serve &&
+                o.gpus.mode != basalt::program::GpuMode::Split &&
+                o.gpus.mode != basalt::program::GpuMode::Tensor) {
+                o.mtp = o.model;
+                o.drafter_auto = true;
+                if (!o.mtp_window_given) o.mtp_window = 4096;
+            }
+        } else if (has_mtp) {
+            o.mtp = o.model;
         }
-        else if (block) o.dflash2 = o.model;
-        else if (has_mtp) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (dense_pack) {

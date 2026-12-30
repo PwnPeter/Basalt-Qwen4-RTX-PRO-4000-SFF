@@ -44,9 +44,15 @@ constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
 
-/// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
+/// Scan-resistant eight-way SLRU cache: hot multi-touch entries (`kHotBit` in slot MSB, zero extra bytes/entry)
+/// occupy a contiguous prefix [0, hot_n) with hot_n <= kProtectedWays, while one-touch entries (e.g. bulk prefill
+/// scans) enter probation at `hot_n` and evict from way `WAYS - 1`. Preserves exact LRU on single-touch sets while
+/// keeping decode-hot rows immune to arbitrarily long prefill scans. Slots never move.
 struct RowCache {
     struct Entry { uint32_t row = EMPTY, slot = 0; };
+    static constexpr size_t kProtectedWays = 5;
+    static constexpr uint32_t kHotBit = 0x80000000u;
+    static constexpr uint32_t kSlotMask = 0x7fffffffu;
     static constexpr size_t block_rows = 4096;
     std::vector<Entry> index;
     std::vector<std::unique_ptr<uint8_t[]>> blocks;
@@ -77,24 +83,36 @@ struct RowCache {
         size_t i = 0;
         while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
         const bool hit = i < WAYS && first[i].row == row;
-        if (i == WAYS) --i;
-        uint32_t slot = first[i].slot;
-        if (!hit) {
-            if (!src) return nullptr;
-            if (first[i].row == EMPTY) {
-                slot = uint32_t(used);
-                const size_t b = slot / block_rows;
-                if (!blocks[b]) {
-                    const size_t count = std::min(block_rows, index.size() - b * block_rows);
-                    blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
-                    if (!blocks[b]) return nullptr;
-                }
-                ++used;
-            }
-            std::memcpy(address(slot), src, width);
+        if (hit) {
+            const uint32_t slot = first[i].slot & kSlotMask;
+            const bool was_hot = (first[i].slot & kHotBit) != 0;
+            for (size_t j = i; j > 0; --j) first[j] = first[j - 1];
+            first[0] = {row, slot | kHotBit};
+            if (!was_hot && first[kProtectedWays].row != EMPTY)
+                first[kProtectedWays].slot &= kSlotMask;
+            return address(slot);
         }
-        for (; i; --i) first[i] = first[i - 1];
-        first[0] = {row, slot};
+        if (!src) return nullptr;
+        size_t hot_n = 0;
+        while (hot_n < kProtectedWays && first[hot_n].row != EMPTY && (first[hot_n].slot & kHotBit) != 0) ++hot_n;
+        uint32_t slot = 0;
+        size_t victim = i;
+        if (i < WAYS) {
+            slot = uint32_t(used);
+            const size_t b = slot / block_rows;
+            if (!blocks[b]) {
+                const size_t count = std::min(block_rows, index.size() - b * block_rows);
+                blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
+                if (!blocks[b]) return nullptr;
+            }
+            ++used;
+        } else {
+            victim = WAYS - 1;
+            slot = first[victim].slot & kSlotMask;
+        }
+        std::memcpy(address(slot), src, width);
+        for (size_t j = victim; j > hot_n; --j) first[j] = first[j - 1];
+        first[hot_n] = {row, slot};
         return address(slot);
     }
     const uint8_t* find(uint32_t row) { return touch(row, nullptr); }

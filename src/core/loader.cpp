@@ -563,6 +563,9 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     const uint64_t ram = platform::ram_usable(hm.physical(), reserve, /*pinned=*/false);
     const uint64_t avail = platform::ram_usable(hm, reserve, /*pinned=*/false);
     if (available_bytes_out != nullptr) *available_bytes_out = ram;
+    // When an explicit host RAM reserve is set (e.g. dual-GPU UMA coexistence --ram-reserve-mib 87040),
+    // never retain the model file in Linux OS page cache so `Cached` does not erode reserved host RAM.
+    if (reserve > 0) return false;
     const uint64_t cg_res = platform::cgroup_ram_reserve(reserve);
     const uint64_t cg_lim = hm.cgroup_limit == ~uint64_t{0}
                                 ? hm.cgroup_limit

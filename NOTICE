@@ -4,18 +4,21 @@ Copyright (c) 2026 Jesús Gulfo / Basalt Contributors
 
 All custom SM 12.0a CUDA kernel and runtime optimizations for Qwen4 35B A3B
 on NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB GDDR7 ECC, 432 GB/s) — including
-NVFP4 dmtp/DFlash-2 and MTP speculative decoding tuning, MXFP8 host RAM and
-direct NVMe/SSD offload optimizations, dual-GPU AMD + NVIDIA coexistence
-configuration, benchmarks, visual assets, and documentation in this
-repository — are Copyright (c) 2026 PwnPeter.
+the adaptive `--drafter auto` Arbiter v2 (DFlash-2 / dmtp / MTP), 100% VRAM
+expert residency & elastic-KV budgeting, fused DMTP combine+norm & PDL-chained
+SM 12.0a decode/verify kernels, bus-friendly MXFP8 direct NVMe/SSD offload
+(`IoBudgetPacer`, `HotExpertStickiness`, deadlock-free 2-layer lookahead),
+dual-GPU AMD + NVIDIA coexistence tuning, benchmarks, visual assets, and
+documentation in this repository — are Copyright (c) 2026 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting both PwnPeter and upstream Jesús Gulfo /
 Basalt Contributors.
 
-Trademarks: The NVIDIA, RTX PRO, Blackwell, and Qwen names and logos shown in
-assets/ belong to their respective owners. They identify the supported
-hardware and model only and do not imply sponsorship or endorsement.
+Trademarks: The NVIDIA, RTX PRO, Blackwell, AMD, and Qwen names and logos
+shown in assets/ and documentation belong to their respective owners. They
+identify the supported hardware and model only and do not imply sponsorship
+or endorsement.
 
 ================================================================================
 Upstream & Third-Party Credits

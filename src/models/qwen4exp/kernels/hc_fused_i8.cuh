@@ -165,26 +165,57 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
     if (!i8) tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
 }
 
-// Before the down items are done: R' for the slice and R' * w_norm.
+// Before the down items are done: R' for the slice and R' * w_norm (vectorized 128-bit float4 with ld.global.ca).
 template <int T>
 __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc;
     const UpSmem u = up_smem(smem, nc, T);
+    if (((nc | sl.c0) & 3) == 0) {
+        const int nc4 = nc >> 2;
+        for (int idx4 = tid; idx4 < T * HC * nc4; idx4 += THREADS) {
+            const int k = idx4 / (HC * nc4), rem = idx4 - k * HC * nc4, c = rem / nc4, dd4 = rem - c * nc4;
+            const int dd = dd4 << 2;
+            const int i = c * N + sl.c0 + dd;
+            float4 rv = ldca_f4(a.R + (size_t) k * D + i);
+            if (a.apply) {
+                const float4 bv = bo_at4<T == 1>(a, k, sl.c0 + dd);
+                const float gw = 2.0f * sigmoidf_(ldca_f32(a.inj_prev + k * HC + c) / (float) HC);
+                rv.x = fmaf(bv.x, gw, rv.x);
+                rv.y = fmaf(bv.y, gw, rv.y);
+                rv.z = fmaf(bv.z, gw, rv.z);
+                rv.w = fmaf(bv.w, gw, rv.w);
+            }
+            const float4 wn = *reinterpret_cast<const float4*>(a.w_norm + i);
+            *reinterpret_cast<float4*>(u.rp + (idx4 << 2)) = rv;
+            *reinterpret_cast<float4*>(u.px + (idx4 << 2)) =
+                make_float4(rv.x * wn.x, rv.y * wn.y, rv.z * wn.z, rv.w * wn.w);
+        }
+        return;
+    }
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         const int i = c * N + sl.c0 + dd;
-        float rv = a.R[(size_t) k * D + i];
-        if (a.apply) rv = fmaf(bo_at<T == 1>(a, k, sl.c0 + dd), 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
+        float rv = ldca_f32(a.R + (size_t) k * D + i);
+        if (a.apply) rv = fmaf(bo_at<T == 1>(a, k, sl.c0 + dd), 2.0f * sigmoidf_(ldca_f32(a.inj_prev + k * HC + c) / (float) HC), rv);
         u.rp[idx] = rv;
         u.px[idx] = rv * a.w_norm[i];
     }
 }
 
-// R' of the slice to the read's R.
+// R' of the slice to the read's R (vectorized 128-bit float4 store).
 template <int T>
 __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc, c0 = sl.c0;
     const UpSmem u = up_smem(smem, nc, T);
+    if (((nc | c0) & 3) == 0) {
+        const int nc4 = nc >> 2;
+        for (int idx4 = tid; idx4 < T * HC * nc4; idx4 += THREADS) {
+            const int k = idx4 / (HC * nc4), rem = idx4 - k * HC * nc4, c = rem / nc4, dd = (rem - c * nc4) << 2;
+            *reinterpret_cast<float4*>(a.R_out + (size_t) k * D + c * N + c0 + dd) =
+                *reinterpret_cast<const float4*>(u.rp + (idx4 << 2));
+        }
+        return;
+    }
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
         a.R_out[(size_t) k * D + c * N + c0 + dd] = u.rp[idx];
@@ -313,13 +344,29 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     __syncthreads();
     stamp<DBG>(dbg, b, 4, tid);
     const bool q8i = up_q8_inline(a);
-    for (int i = tid; i < T * nc; i += THREADS) {
-        const int k = i / nc, col = i - k * nc;
-        float s = 0.0f;
+    if (!q8i && ((nc | c0) & 3) == 0) {
+        const int nc4 = nc >> 2;
+        for (int i4 = tid; i4 < T * nc4; i4 += THREADS) {
+            const int k = i4 / nc4, col = (i4 - k * nc4) << 2;
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += u.g[(k * HC + c) * nc + col];
-        a.mixed[(size_t) k * N + c0 + col] = s / (float) HC;
-        if (q8i) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + c0 / 32, tid & 31);
+            for (int c = 0; c < HC; ++c) {
+                const float4 gv = *reinterpret_cast<const float4*>(u.g + (k * HC + c) * nc + col);
+                s.x += gv.x; s.y += gv.y; s.z += gv.z; s.w += gv.w;
+            }
+            constexpr float kInvHc = 1.0f / (float) HC;
+            *reinterpret_cast<float4*>(a.mixed + (size_t) k * N + c0 + col) =
+                make_float4(s.x * kInvHc, s.y * kInvHc, s.z * kInvHc, s.w * kInvHc);
+        }
+    } else {
+        for (int i = tid; i < T * nc; i += THREADS) {
+            const int k = i / nc, col = i - k * nc;
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) s += u.g[(k * HC + c) * nc + col];
+            a.mixed[(size_t) k * N + c0 + col] = s / (float) HC;
+            if (q8i) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + c0 / 32, tid & 31);
+        }
     }
     stamp<DBG>(dbg, b, 5, tid);
 }

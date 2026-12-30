@@ -422,6 +422,23 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
     return want;
 }
 
+namespace {
+ZeroLoanWorkspacePlan eval_zero_loan(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ses,
+                                     bool keep_loan, bool beside, bool single_stage, int64_t tokens, int64_t chunk,
+                                     uint64_t free_b, uint64_t reserve_b, bool reserve_given, int driver_floor_mib) {
+    ZeroLoanWorkspaceInput zi{keep_loan, beside, single_stage, tokens, chunk, free_b, reserve_b,
+                              reserve_given, (uint64_t) std::max<int>(0, driver_floor_mib) << 20, 0, 0};
+    if (!keep_loan && !beside && single_stage && tokens > 0 && chunk > 0 && tokens <= chunk && chunk <= kZeroLoanMaxTokens) {
+        basalt::prefill::Prefill::set_ring_depth(kZeroLoanRingPreferred);
+        zi.need_preferred_bytes = basalt::prefill::Prefill::bytes_needed(g, ses, chunk);
+        basalt::prefill::Prefill::set_ring_depth(kZeroLoanRingTight);
+        zi.need_tight_bytes = basalt::prefill::Prefill::bytes_needed(g, ses, chunk);
+        basalt::prefill::Prefill::set_ring_depth(kFullRing);
+    }
+    return plan_zero_loan_workspace(zi);
+}
+}  // namespace
+
 std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t tokens) {
     if (pf_parts.empty()) return 0;
     if (pf_parts.size() != 1 || !stages.empty()) return std::nullopt;
@@ -441,8 +458,11 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t token
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
-                           own_headroom(o.batch, tokens, chunk);
+    const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+    const ZeroLoanWorkspacePlan zp = eval_zero_loan(
+        g, *p.ses, keep_loan, false, stages.empty(), tokens, chunk, free_now, reserve, o.vram_reserve_given, vram_floor_mib());
+    if (zp.eligible) return zp.shortfall_bytes;
+    const uint64_t floor = reserve + own_headroom(o.batch, tokens, chunk);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -520,76 +540,89 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         return false;
     }
     bool any = false;
-    const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
+    int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
     // `--exp beside_loan=1`: a read beside the decoding slots lends cache slots even when the card has room for its
     // buffers of its own, so the two ways are measured on one binary
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     for (PfPart& p : rt_.pf_parts) {
         if (p.first < 0) continue;
-        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
-        // A read lends nothing when the card has room for its buffers of its own: its layout then sits outside the
-        // cache, so no expert leaves its slot, nothing is refilled after the prompt and every window computes it
-        // where it lies.  (The loan's guard, `move_routed_below`, needs the adaptive tier's usage table, which does not exist
-        // when every expert is resident - the same case in which the card has room.)  One prompt path only: with
-        // stages the read is exclusive and lends as idle.
+        int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
         if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
-            // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
-            size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
-            bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
-            // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + own_headroom(rt_.o.batch, tokens, want);
-            // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
-            // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
-            // With one slot a held region may come from a part of one chunk: a longer part tests the free memory again.
-            if (p.own != nullptr && (p.own_bytes < need || (rt_.o.batch <= 1 && tokens > want))) free_own(p);
+            size_t free_b = 0, total_b = 0;
+            bool mem_read = false;
+            uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            uint64_t own_floor = reserve + own_headroom(rt_.o.batch, tokens, want);
+            int target_ring = beside_ ? rt_.kRingDecoding : kFullRing;
+            bool short_zero_loan = false;
+            if (!beside_ && tokens <= want && want <= kZeroLoanMaxTokens) {
+                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                if (!mem_read) (void) cudaGetLastError();
+                const uint64_t free_own_b = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
+                const ZeroLoanWorkspacePlan zp = eval_zero_loan(
+                    rt_.g, *p.ses, keep_loan, beside_, rt_.stages.empty(), tokens, want,
+                    mem_read ? free_own_b : 0, reserve, rt_.o.vram_reserve_given, vram_floor_mib());
+                if (zp.eligible && zp.fits) {
+                    short_zero_loan = true;
+                    target_ring = zp.ring_depth;
+                    need = zp.need_bytes;
+                    own_floor = zp.floor_bytes;
+                }
+            }
+            if (p.own != nullptr && (p.own_bytes < need || (!short_zero_loan && rt_.o.batch <= 1 && tokens > want))) {
+                free_own(p);
+                mem_read = false;
+            }
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
-                if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
-                const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
-                bool kept = false;
-                if (room) {
-                    kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
-                    if (!kept) (void) cudaGetLastError();   // a refused malloc: this code's own error
+                if (!mem_read) {
+                    mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                    if (!mem_read) (void) cudaGetLastError();
                 }
-                if (kept) {
-                    p.own = ptr;
-                    p.own_bytes = need;
-                    rt_.repro_prompt_note(p.cache, (uint64_t) need);
-                    basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
-                                         "GiB of memory of its own and lends no cache slot",
-                                      (double) need / 1073741824.0);
+                if (mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need)) {
+                    if (cudaMalloc(&ptr, (size_t) need) == cudaSuccess) {
+                        p.own = ptr;
+                        p.own_bytes = need;
+                        rt_.repro_prompt_note(p.cache, (uint64_t) need);
+                        basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
+                                             "GiB of memory of its own (ring %d) and lends no cache slot",
+                                          (double) need / 1073741824.0, target_ring);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
                 }
             }
             if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
-                // the adaptive tier's copies in flight land before the read starts, as on the loan path
                 rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-                // an earlier part of this prompt was read alone with a loan out: it goes back, table and all
                 if (!p.lent.empty()) {
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
+                basalt::prefill::Prefill::set_ring_depth(target_ring);
+                const int own_ring = (int) basalt::prefill::Prefill::ring_slots_for(want);
+                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != own_ring) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
-                        // the layout did not bind on the region: the read lends cache slots below
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
                                              "out in memory of its own (%s): lending cache slots", e.c_str());
                         free_own(p);
                         e.clear();
+                        basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
                     } else {
                         p.own_now = true;
-                        p.first_now = -1;   // no cache layout: the next loan from the cache always relayouts
+                        p.first_now = -1;
+                        ring_now = own_ring;
                     }
                 }
                 if (p.own_now) {
                     p.lent_chunk = 0;
-                    continue;   // nothing is lent: no table entry moves, nothing to upload, no slot to move out
+                    continue;
                 }
             }
+            basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
+            ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
+            first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
@@ -661,9 +694,14 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 
 bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    // Drain any prior prompt's async lane-1 commit before this prompt writes new taps into lane_[1].taps.
+    if (rt_.df_on && rt_.dflash2.prompt_commit_pending()) {
+        const basalt::core::OnDevice on_df(0);
+        if (!rt_.dflash2.sync_prompt_commit(e)) return false;
+    }
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
+    const auto on_chunk = [this, &head, b0](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
         const float* R_rows = R_rows_in;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
@@ -735,8 +773,9 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
             const basalt::core::OnDevice on_df(0);
+            const bool async_final = (p0 + T == b0) && !rt_.multi_gpu && !rt_.mail_.on();
             if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce,
-                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr))
+                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr, async_final))
                 return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
@@ -912,8 +951,9 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     }
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
-    // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    if (release_own && !rt_.keep_own_)
+    // Defer freeing p.own to round_begin() while an async final-chunk dflash2 commit runs on own_ so TTFT never stalls.
+    const bool defer_for_df = rt_.df_on && rt_.dflash2.prompt_commit_pending();
+    if (release_own && !rt_.keep_own_ && !defer_for_df)
         for (PfPart& p : rt_.pf_parts) free_own(p);
     return true;
 }

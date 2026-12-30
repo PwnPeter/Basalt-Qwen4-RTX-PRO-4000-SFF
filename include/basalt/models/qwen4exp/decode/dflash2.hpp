@@ -32,6 +32,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/deferred_tap_ring.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -176,14 +177,36 @@ public:
     int tap_slot(int64_t l) const;
 
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
-    /// drafter's own stream and returns once it has run.
+    /// drafter's own stream and returns once it has run unless `async_commit` is true, in which case `prompt_done_ev_`
+    /// is recorded on `own_` and waited on GPU-side before the next draft or lane-0 commit (hiding final-chunk commit
+    /// behind token-0 decode instead of stalling TTFT).
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                const uint16_t* taps_override = nullptr);
-    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
-    /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
-    /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
-    /// knows how many it keeps.
+                const uint16_t* taps_override = nullptr, bool async_commit = false);
+    /// True while a non-blocking lane-1 prompt commit is still executing on `own_`.
+    bool prompt_commit_pending() const;
+    /// Orders stream `s` after any pending async lane-1 prompt commit on the GPU without blocking the host.
+    bool wait_prompt_commit(cudaStream_t s, std::string& err);
+    /// Blocks host until any pending async lane-1 prompt commit finishes (before reusing lane-1 taps on a new prompt).
+    bool sync_prompt_commit(std::string& err);
+    /// Orders stream `s` after any pending early commit (`commit_after` / `commit_window_after`) on `early_`.
+    bool wait_early_commit(cudaStream_t s, std::string& err);
+    /// Zero-tax deferred tap buffering while native MTP runs: copies `n` tap rows asynchronously into session `sess`'s
+    /// 256-row (5 MiB) circular VRAM ring with zero GEMMs.
+    bool defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
+                    const uint16_t* taps_override = nullptr);
+    /// Flushes all buffered deferred tap rows for session `sess` into its K/V rings on transition `MTP -> Block`.
+    bool flush_deferred(int sess, cudaStream_t s, std::string& err);
+    /// Discards any buffered deferred taps for session `sess` (on slot reset or conversation rewind).
+    void drop_deferred(int sess);
+    /// Number of tap rows currently buffered in session `sess`'s deferred ring.
+    int deferred_count(int sess) const;
+    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), recording
+    /// `early_done_` so the next draft or commit orders behind it on the GPU without touching `s` during window execution.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// commit_window(...) on the drafter's early stream once `after` has fired (a batch window's taps for R <= 16),
+    /// hiding the drafter context commit behind target Layers 36-39 + lm_head.
+    bool commit_window_after(cudaEvent_t after, const int* sess, const int* row0, const int* n, const int64_t* pos,
+                             int count, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -325,6 +348,11 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
+    struct DeferredTapBuf {
+        uint16_t* buf = nullptr;             // lazily allocated [DeferredTapRingMeta::kCap][tap_ld()] BF16 in VRAM
+        DeferredTapRingMeta meta;
+    };
+    std::vector<DeferredTapBuf> deferred_;   // [session] circular tap buffer while MTP runs under --drafter auto
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
@@ -347,6 +375,9 @@ private:
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
+    bool early_pending_ = false;
+    cudaEvent_t prompt_done_ev_ = nullptr;
+    bool prompt_done_pending_ = false;
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;

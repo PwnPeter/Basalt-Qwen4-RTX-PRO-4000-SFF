@@ -15,6 +15,13 @@
 namespace basalt::kernels {
 namespace {
 
+__device__ __forceinline__ float gdn_ldca_f32(const float* p) {
+    float v;
+    asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(v) : "l"(p));
+    return v;
+}
+
+template <bool W4>
 __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __restrict__ hist,
                                                               const float* __restrict__ qkv,
                                                               const float* __restrict__ w, float* __restrict__ h,
@@ -28,10 +35,16 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int src = t + j;          // index into [hist(3) | x...]
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        win[j] = src < 3 ? hist[c * 3 + src] : gdn_ldca_f32(qkv + (size_t) (src - 3) * C + c);
     }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = gdn_ldca_f32(qkv + (size_t) t * C + c);
+    float sum;
+    if constexpr (W4) {
+        const float4 wv = reinterpret_cast<const float4*>(w)[c];
+        sum = v0 * wv.x + v1 * wv.y + v2 * wv.z + x * wv.w;
+    } else {
+        sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    }
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
@@ -41,10 +54,12 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(const float* __res
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= rsqrtf(ss + eps);
     }
+    pdl_launch_dependents();
     h[(size_t) t * C + c] = y;
 }
 
 // gdn_conv_l2_multi_kernel over a segmented window: row t = blockIdx.y reads its own segment's history and rows
+template <bool W4>
 __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __restrict__ rows, size_t hist_off,
                                                             const float* __restrict__ qkv, const float* __restrict__ w,
                                                             float* __restrict__ h, int C, int qk_heads, float eps) {
@@ -59,10 +74,16 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int src = r.j + j;
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (r.row0 + src - 3) * C + c];
+        win[j] = src < 3 ? hist[c * 3 + src] : gdn_ldca_f32(qkv + (size_t) (r.row0 + src - 3) * C + c);
     }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = qkv[(size_t) t * C + c];
-    float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = gdn_ldca_f32(qkv + (size_t) t * C + c);
+    float sum;
+    if constexpr (W4) {
+        const float4 wv = reinterpret_cast<const float4*>(w)[c];
+        sum = v0 * wv.x + v1 * wv.y + v2 * wv.z + x * wv.w;
+    } else {
+        sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+    }
     float y = sum / (1.0f + __expf(-sum));
     if ((int) blockIdx.x < qk_heads) {
         float sq = y * y;
@@ -72,6 +93,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_seg_kernel(const SegRow* __rest
         const float ss = part[0] + part[1] + part[2] + part[3];
         y *= rsqrtf(ss + eps);
     }
+    pdl_launch_dependents();
     h[(size_t) t * C + c] = y;
 }
 
@@ -655,6 +677,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
             y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (SILU ? zz / (1.0f + __expf(-zz)) : 1.0f / (1.0f + __expf(-zz)));
         }
     }
+    pdl_launch_dependents();
     if (write && n > 0) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];

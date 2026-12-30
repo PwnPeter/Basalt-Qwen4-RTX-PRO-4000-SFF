@@ -67,13 +67,13 @@
 | 2× 75K Context (2 users) | **78.0 tok/s** | 2/2 needles PASS |
 | Cold Boot | **28.9 s** | 0.5 GiB RAM (+0.11 GiB page cache) |
 
-### Simultaneous Dual-GPU Coexistence (AMD Strix Halo `gfx1151` + RTX PRO 4000 SFF 60W)
+### Simultaneous Dual-GPU Coexistence (AMD Strix Halo + RTX PRO 4000 SFF)
 
-| Profile | RTX Output | AMD iGPU Impact | Combined / Notes |
+| Profile | RTX&nbsp;Decode | AMD iGPU Impact | Combined / Notes |
 | :--- | ---: | :--- | :--- |
-| **NVFP4 (`auto`)** | **218.4 tok/s** | **79.4 tok/s** (0 evictions) | **297.7 tok/s** (+0.19 GiB cache) |
-| **MXFP8 SSD (`v1.1.0`)** | **50.7 tok/s** | **+0.5%** (72.95 → 73.35 tok/s) | **Zero AMD slowdown** (0.5 GiB RAM) |
-| Stock MXFP8 SSD | — | -62.9% decode slowdown | Saturated shared LPDDR5X bus |
+| **NVFP4 (`auto`)** | **218.4&nbsp;tok/s** | **79.4 tok/s** (0 evictions) | **297.7 tok/s** (+0.19 GiB cache) |
+| **MXFP8 SSD** | **50.7&nbsp;tok/s** | **+0.5%** (72.95 → 73.35) | **Zero slowdown** (0.5 GiB RAM) |
+| Stock&nbsp;MXFP8&nbsp;SSD | — | -62.9% slowdown | Saturated shared LPDDR5X bus |
 
 <sub>*Measured simultaneously on one 128 GiB UMA host running an active model on AMD Strix Halo alongside Qwen4 35B A3B on RTX PRO 4000 SFF: `IoBudgetPacer` + `HotExpertStickiness` eliminates host-RAM bus contention completely (-62.9% → +0.5%).*</sub>
 

@@ -3,6 +3,8 @@
 // values a thread multiplies sits in one word beside the NVFP4 code byte holding the same two positions.
 #pragma once
 
+#include <cstddef>
+
 #if defined(__CUDACC__)
 #define BASALT_XH_HD __host__ __device__
 #else
@@ -13,5 +15,8 @@ namespace basalt::kernels::xt {
 
 /// Where value i of an activation row sits.
 BASALT_XH_HD constexpr int xh_pos(int i) { return (i & ~15) | ((i & 7) << 1) | ((i >> 3) & 1); }
+
+/// The first value of an activation row's pair word i; the second is eight values on.
+BASALT_XH_HD constexpr std::size_t xh_pair_first(std::size_t i) { return (i >> 3) * 16 + (i & 7); }
 
 }  // namespace basalt::kernels::xt

@@ -526,9 +526,11 @@ void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t*
     check_launch("copy_i32x3_from_mapped");
 }
 
-__global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
+__global__ void copy_i32_segs_from_mapped_kernel(const __grid_constant__ MappedSegs s) {
     int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    for (int k = 0; k < s.count; ++k) {
+#pragma unroll
+    for (int k = 0; k < kMappedSegs; ++k) {
+        if (k >= s.count) break;
         if (i < s.n[k]) {
             s.dst[k][i] = ((const volatile int32_t*) s.src[k])[i];
             return;

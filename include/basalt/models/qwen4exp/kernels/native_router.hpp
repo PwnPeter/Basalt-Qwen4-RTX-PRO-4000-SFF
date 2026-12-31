@@ -5,6 +5,8 @@
 
 namespace basalt::kernels {
 
+struct DmPlan;
+
 // Pinned CUDA topk-moe contract for ONE token, n_expert experts, top k, softmax,
 // no selection bias, lower normalization clamp 2^-14, and scale 1.
 // Reads n_expert finite F32 logits; writes k I32 IDs and k F32 weights. Equal
@@ -30,6 +32,11 @@ struct ResidentPlanArgs {
     long long capx = 0;
     uint32_t* plan_err = nullptr;
     uint32_t* tally = nullptr;   ///< the layer's routed-expert counts [n_expert] (device, added to; null: none kept)
+    // native_router_pair_plan_2048 only
+    DmPlan* dm_plan = nullptr;   ///< instead of `plan`: the device-planned tail's plan, dec_moe_route's mode 1 on one card
+    uint16_t* xh = nullptr;      ///< also the input rows as the tile experts read them (xt::xh_pos); null: not written
+    bool xh_bf16 = false;        ///< `xh` as bf16 (the MXFP8 experts) instead of f16
+    bool sh_sigmoid = false;     ///< sh_g is the shared expert's gate (dec_moe_combine's), not the gate's input
 };
 /// native_router_multi followed by resident_plan over its n_tok * k entries, in one launch with the same outputs
 /// (n_tok * k at most kRoutePlanMax).
@@ -39,7 +46,8 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
 /// Fused BF16xFP32 router+shared-gate GEMV, top-8 routing, and resident plan for n_in == 2048, n_expert == 256,
 /// k == 8, and n_tok in [1, 16] (covering both solo DFlash-2 T<=8 and C2 batch windows T=9..16 with register-resident
 /// BF16 weight reuse and exact multi-group plan_128 splitting). Bit-identical to bf16_gemv_fp32_mmvf_pair +
-/// native_router_multi + resident_plan. `done_ctr` is a device-zeroed 4-byte counter self-reset by the last CTA.
+/// native_router_multi + resident_plan (or dec_moe_route's mode 1 with `dm_plan`). `done_ctr` is a device-zeroed 4-byte
+/// counter self-reset by the last CTA.
 inline bool native_router_pair_plan_supported(int n_in, int n_expert, int k, int n_tok) {
     return n_in == 2048 && n_expert == 256 && k == 8 && n_tok >= 1 && n_tok <= 16;
 }

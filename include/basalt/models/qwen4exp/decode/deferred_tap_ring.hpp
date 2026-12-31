@@ -45,6 +45,9 @@ struct DeferredTapRingMeta {
         return pos[(head + count - 1) % kCap] + 1;
     }
 
+    /// Whether `n` rows at `pos0` continue the buffered ones but no longer fit: a caller that needs them all flushes first.
+    bool spills(int64_t pos0, int n) const { return count > 0 && next_expected_pos() == pos0 && count + n > kCap; }
+
     /// Records `n` contiguous tap rows starting at sequence position `pos0` and fills `out[0..ret)` with the 1 or 2
     /// contiguous destination spans inside the circular `[0, kCap)` buffer. Resets automatically if `pos0` is not
     /// contiguous with the buffered tail (e.g. after a conversation rewind or slot reuse).

@@ -625,8 +625,28 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, Fi
     if (!valid_workers(workers, err)) return false;
     impl_->no_buffering = cache != FileCache::Use;
     impl_->writable = false;
+#if defined(O_DIRECT)
     if (impl_->no_buffering)
         impl_->fd = backing_fd >= 0 ? open_unbuffered(backing_fd) : ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+#elif defined(F_GETPATH) && defined(F_NOCACHE)
+    // A dup shares the original descriptor's cache settings. Reopen and verify the same file before changing them.
+    if (impl_->no_buffering) {
+        char name[PATH_MAX];
+        const char* p = path.c_str();
+        if (backing_fd >= 0) p = ::fcntl(backing_fd, F_GETPATH, name) == 0 ? name : nullptr;
+        if (p) impl_->fd = ::open(p, O_RDONLY | O_CLOEXEC);
+        struct stat a{}, b{};
+        if (impl_->fd >= 0 && ((backing_fd >= 0 && (::fstat(backing_fd, &a) || ::fstat(impl_->fd, &b) ||
+                                                   a.st_dev != b.st_dev || a.st_ino != b.st_ino)) ||
+                               ::fcntl(impl_->fd, F_NOCACHE, 1) != 0)) {
+            ::close(impl_->fd);
+            impl_->fd = -1;
+            errno = EINVAL;
+        }
+    }
+#else
+    impl_->no_buffering = false;
+#endif
     if (impl_->fd < 0 && (!impl_->no_buffering || backing_fd >= 0 || errno == EINVAL)) {
         // A duplicate keeps buffered reads on the loaded file even if its path now resolves to another file.
         impl_->no_buffering = false;
@@ -654,12 +674,21 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     close();
     if (!valid_workers(workers, err)) return false;
     impl_->no_buffering = true;
-    const int flags = O_RDWR | O_CREAT | (exclusive ? O_EXCL : O_TRUNC) | O_CLOEXEC | O_DIRECT;
-    impl_->fd = ::open(path.c_str(), flags, 0600);
+    const int flags = O_RDWR | O_CREAT | (exclusive ? O_EXCL : O_TRUNC) | O_CLOEXEC;
+#if defined(O_DIRECT)
+    impl_->fd = ::open(path.c_str(), flags | O_DIRECT, 0600);
     if (impl_->fd < 0 && errno == EINVAL) {
         impl_->no_buffering = false;
-        impl_->fd = ::open(path.c_str(), flags & ~O_DIRECT, 0600);
+        impl_->fd = ::open(path.c_str(), flags, 0600);
     }
+#else
+    impl_->fd = ::open(path.c_str(), flags, 0600);
+#if defined(F_NOCACHE)
+    impl_->no_buffering = impl_->fd >= 0 && ::fcntl(impl_->fd, F_NOCACHE, 1) == 0;
+#else
+    impl_->no_buffering = false;
+#endif
+#endif
     if (impl_->fd < 0) {
         impl_->no_buffering = false;
         err = "DirectFile: cannot create " + path + " (" + os_error_text((uint32_t) errno) + ")";

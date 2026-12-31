@@ -191,7 +191,7 @@ public:
     /// Orders stream `s` after any pending early commit (`commit_after` / `commit_window_after`) on `early_`.
     bool wait_early_commit(cudaStream_t s, std::string& err);
     /// Zero-tax deferred tap buffering while native MTP runs: copies `n` tap rows asynchronously into session `sess`'s
-    /// 256-row (5 MiB) circular VRAM ring with zero GEMMs.
+    /// 256-row (5 MiB) circular VRAM ring with zero GEMMs; a full ring goes into the K/V rings first.
     bool defer_taps(int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
                     const uint16_t* taps_override = nullptr);
     /// Flushes all buffered deferred tap rows for session `sess` into its K/V rings on transition `MTP -> Block`.
@@ -225,6 +225,12 @@ public:
     const float* slot_q_p_dev(int sess, int out_bank = 0) const {
         return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
     }
+    /// The last solo draft's second choice at position j and its chance relative to the first (-1: none), with has_alternates().
+    int32_t second(int j, float& odds) const {
+        odds = alt_ready_ ? h_solo_->alt[j].ratio : 0.f;
+        return alt_ready_ ? h_solo_->alt[j].id : -1;
+    }
+    bool has_alternates() const { return alt_ready_; }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
     const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
     const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
@@ -386,6 +392,7 @@ private:
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pair_weight_ = nullptr;   // DFlash 2 selector weight by depth, shared by all slots
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
@@ -442,6 +449,7 @@ private:
     std::vector<SoloGraph> solo_graphs_;   // the most recently used last
     bool solo_warmed_ = false;     // a draft has run every kernel once
     bool solo_declined_ = false;   // the card had no room for a graph
+    bool alt_ready_ = false;       // the last solo draft taken recorded its second choices
     bool solo_signalled_ = false;  // the draft in flight ends with its number in `done`
     struct SoloIo {
         kernels::CandidateDraw draw;
@@ -449,6 +457,7 @@ private:
         int32_t meta[4 * Dflash2Config::kMaxBlock] = {};   // the block's tokens, then three positions a row
         int32_t ids[Dflash2Config::kMaxBlock] = {};
         float conf[Dflash2Config::kMaxBlock] = {};
+        kernels::CandidateDraw::Alternate alt[Dflash2Config::kMaxBlock] = {};
         alignas(64) uint32_t done = 0;
     };
     SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;

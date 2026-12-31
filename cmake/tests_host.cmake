@@ -25,6 +25,12 @@ target_link_libraries(ram_table_shared_processes_test PRIVATE core ${_gpu_runtim
 basalt_embed_manifest(ram_table_shared_processes_test)
 basalt_cpu_test(NAME ram_table_shared_processes_test COMMAND ram_table_shared_processes_test)
 set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
+# Pressure timing and elastic KV accounting use a synthetic clock and no device.
+add_executable(vram_pressure_test tests/core/vram_pressure_test.cpp)
+target_link_libraries(vram_pressure_test PRIVATE platform warnings)
+basalt_embed_manifest(vram_pressure_test)
+basalt_cpu_test(NAME vram_pressure_test COMMAND vram_pressure_test)
+
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})

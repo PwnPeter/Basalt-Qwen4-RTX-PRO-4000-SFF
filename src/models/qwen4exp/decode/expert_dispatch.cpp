@@ -167,6 +167,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr;
     const bool host_plan = d.plan != nullptr && !ext && n <= d.plan->cap;
+    // Keep buffered decode reads on the OS page cache (~200 MiB hot working set) while suppressing readahead under
+    // dual-GPU RAM reserve guards; O_DIRECT remains active on prefill, VRAM promotions, and pressure restores.
     const bool allow_advise =
         d.src != nullptr && basalt::platform::ram_reserve() <= basalt::platform::kDefaultRamReserveBytes;
     // Device-planned windows need no host grouping when file read-ahead is suppressed.
@@ -311,11 +313,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     const auto c2 = std::chrono::steady_clock::now();
     int njobs = 0;
-    int32_t job_expert[kMaxWindowEntries];
-    uint8_t job_is_file[kMaxWindowEntries];
-    int job_fd[kMaxWindowEntries];
-    uint64_t job_off[kMaxWindowEntries];
-    bool any_file_miss = false;
     const bool per_exp = native && lay.has_per_expert(d.layers);
     std::vector<NativeFmt> per_fmts;
     if (per_exp) per_fmts.reserve((size_t) n);
@@ -365,14 +362,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
-                job_expert[(size_t) jo] = (int32_t) e;
-                int efd = -1;
-                uint64_t eoff = 0;
-                const bool is_file = !d.src->pinned(d.layers, e) && d.src->file_extent(d.layers, e, efd, eoff);
-                job_is_file[(size_t) jo] = is_file ? 1 : 0;
-                job_fd[(size_t) jo] = efd;
-                job_off[(size_t) jo] = eoff;
-                if (is_file) any_file_miss = true;
                 if (per_exp) {
                     const auto& lf = lay.fmt[(size_t) d.layers];
                     NativeFmt ef;
@@ -412,145 +401,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                            std::min(ExpertPool::kMaxSplitMulti, count - j0), !d.prompt,
                                            adapt ? &adapt : nullptr);
     };
-    bool ran_staged = false;
-    // Live 60W RTX silicon A/B proved forced O_DIRECT on decode SSD misses regressed
-    // MXFP8 decode 4-8x (29.9 -> 7.6 tok/s) by bypassing the ~200 MiB hot page cache
-    // while prefill O_DIRECT + IoBudgetPacer already keeps dual-GPU coexistence <= 0.11 GiB.
-    if (false && any_file_miss && njobs > 0) {
-        // Stop any in-flight CpuWarm job BEFORE touching DecodeSsdStager so warm_select cannot race prepare_layer.
+    // Buffered mmap demand reads preserve the ~200 MiB hot decode working set in RAM and avoid NVMe thermal
+    // throttling; DecodeSsdStager stays active for O_DIRECT VRAM promotions (tiers.cpp) and pressure regrow (kv.cpp).
+    if (d.ssd_stager != nullptr && d.ssd_stager->has_active_prefetch()) {
         if (d.pool != nullptr) d.pool->idle_stop();
-        if (!d.ssd_stager) d.ssd_stager = std::make_shared<DecodeSsdStager>();
-        const auto io_cfg = basalt::prefill::resolve_decode_io_budget(
-            basalt::platform::ram_reserve(), /*any_file=*/true,
-            exp_flag("decode_ssd_io_mbps", -1.0), exp_flag("decode_ssd_io_burst_mib", -1.0),
-            (int) exp_flag("decode_ssd_io_threads", -1.0), (int) exp_flag("decode_ssd_prefetch", -1.0));
-        const size_t max_blob = (size_t) std::max<uint64_t>(lay.max_blob, lay.blob_bytes(d.layers));
-        if (d.ssd_stager->configure(max_blob, io_cfg)) {
-            ran_staged = true;
-            // Deduplicate file-backed experts so an expert split across > MAXT rows is read once via O_DIRECT.
-            std::vector<int32_t> file_experts;
-            std::vector<SsdExpertReq> file_reqs;
-            file_experts.reserve((size_t) njobs);
-            file_reqs.reserve((size_t) njobs);
-            for (int jo = 0; jo < njobs; ++jo) {
-                if (!job_is_file[(size_t) jo]) continue;
-                const int32_t e = job_expert[(size_t) jo];
-                if (std::find(file_experts.begin(), file_experts.end(), e) != file_experts.end()) continue;
-                file_experts.push_back(e);
-                file_reqs.push_back(SsdExpertReq{e, job_fd[(size_t) jo], job_off[(size_t) jo],
-                                                 (size_t) lay.blob_size(d.layers, e),
-                                                 d.jobs_multi[(size_t) jo].blob});
-            }
-            DecodeSsdStager::PreparedPrefetch prep;
-            d.ssd_stager->prepare_layer((int) d.layers, file_experts.data(), (int) file_experts.size(), prep);
-
-            auto find_ready = [&](int32_t e) -> const uint8_t* {
-                for (int r = 0; r < prep.n_ready; ++r)
-                    if (prep.ready[r].expert == e) return prep.ready[r].ptr;
-                return nullptr;
-            };
-            auto find_pending = [&](int32_t e) -> int {
-                for (int p = 0; p < prep.n_pending; ++p)
-                    if (prep.pending[p].expert == e) return p;
-                return -1;
-            };
-
-            std::vector<ExpertJobMulti> ready_jobs;
-            std::vector<int> pending_job_idx;
-            std::vector<int> pending_slot_idx;
-            ready_jobs.reserve((size_t) njobs);
-            for (int jo = 0; jo < njobs; ++jo) {
-                if (!job_is_file[(size_t) jo]) {
-                    ready_jobs.push_back(d.jobs_multi[(size_t) jo]);
-                    continue;
-                }
-                const int32_t e = job_expert[(size_t) jo];
-                if (const uint8_t* rptr = find_ready(e)) {
-                    ExpertJobMulti jcopy = d.jobs_multi[(size_t) jo];
-                    jcopy.blob = rptr;
-                    ready_jobs.push_back(jcopy);
-                } else if (const int pi = find_pending(e); pi >= 0) {
-                    pending_job_idx.push_back(jo);
-                    pending_slot_idx.push_back(pi);
-                }
-            }
-            std::vector<SsdExpertReq> unprefetched;
-            unprefetched.reserve(file_reqs.size());
-            for (const SsdExpertReq& r : file_reqs) {
-                if (find_ready(r.expert) != nullptr || find_pending(r.expert) >= 0) continue;
-                unprefetched.push_back(r);
-            }
-            std::sort(unprefetched.begin(), unprefetched.end(), [](const SsdExpertReq& a, const SsdExpertReq& b) {
-                if (a.fd != b.fd) return a.fd < b.fd;
-                if (a.off != b.off) return a.off < b.off;
-                return a.expert < b.expert;
-            });
-
-            // 1. Run RAM + already-landed prefetch hits IMMEDIATELY while in-flight matched prefetch reads finish.
-            if (!ready_jobs.empty()) run_batch(ready_jobs.data(), (int) ready_jobs.size());
-
-            // 2. Finish matched in-flight prefetch reads; overlap pending prefetch compute with Wave 0 (or next-layer prefetch).
-            const uint8_t* pending_ptrs[DecodeSsdStager::kMaxPrefetchSlots] = {};
-            if (prep.n_pending > 0 || prep.n_ready > 0) d.ssd_stager->wait_prefetch_done(prep, pending_ptrs);
-
-            std::vector<ExpertJobMulti> pending_jobs;
-            pending_jobs.reserve(pending_job_idx.size());
-            for (size_t m = 0; m < pending_job_idx.size(); ++m) {
-                ExpertJobMulti jcopy = d.jobs_multi[(size_t) pending_job_idx[m]];
-                if (pending_ptrs[pending_slot_idx[m]] != nullptr) jcopy.blob = pending_ptrs[pending_slot_idx[m]];
-                pending_jobs.push_back(jcopy);
-            }
-
-            const int n_unpre = (int) unprefetched.size();
-            if (n_unpre == 0) {
-                // pending_jobs reads from pre_bank_; finish its CPU matmuls BEFORE overwriting pre_bank_ with layer l+1!
-                if (!pending_jobs.empty()) run_batch(pending_jobs.data(), (int) pending_jobs.size());
-                (void) d.ssd_stager->trigger_armed_prefetch();
-            } else {
-                const int n_waves = (n_unpre + DecodeSsdStager::kWaveSlots - 1) / DecodeSsdStager::kWaveSlots;
-                const int w0_n = std::min(DecodeSsdStager::kWaveSlots, n_unpre);
-                d.ssd_stager->start_wave(0, unprefetched.data(), w0_n);
-                if (!pending_jobs.empty()) run_batch(pending_jobs.data(), (int) pending_jobs.size());
-
-                std::vector<ExpertJobMulti> wave_jobs;
-                wave_jobs.reserve((size_t) njobs);
-                for (int w = 0; w < n_waves; ++w) {
-                    SsdExpertReq w_items[DecodeSsdStager::kWaveSlots];
-                    const uint8_t* w_ptrs[DecodeSsdStager::kWaveSlots] = {};
-                    const int got = d.ssd_stager->wait_wave(w & 1, w_items, w_ptrs);
-                    if (w + 1 < n_waves) {
-                        const int off_next = (w + 1) * DecodeSsdStager::kWaveSlots;
-                        const int wn = std::min(DecodeSsdStager::kWaveSlots, n_unpre - off_next);
-                        d.ssd_stager->start_wave((w + 1) & 1, unprefetched.data() + off_next, wn);
-                    } else {
-                        // Final NVMe wave landed: overlap layer l+1 predictive O_DIRECT prefetch with this wave's CPU GEMV!
-                        (void) d.ssd_stager->trigger_armed_prefetch();
-                    }
-                    wave_jobs.clear();
-                    for (int jo = 0; jo < njobs; ++jo) {
-                        if (!job_is_file[(size_t) jo]) continue;
-                        const int32_t e = job_expert[(size_t) jo];
-                        for (int m = 0; m < got; ++m) {
-                            if (w_items[m].expert == e) {
-                                ExpertJobMulti jcopy = d.jobs_multi[(size_t) jo];
-                                if (w_ptrs[m] != nullptr) jcopy.blob = w_ptrs[m];
-                                wave_jobs.push_back(jcopy);
-                                break;
-                            }
-                        }
-                    }
-                    if (!wave_jobs.empty()) run_batch(wave_jobs.data(), (int) wave_jobs.size());
-                }
-            }
-        }
+        d.ssd_stager->cancel_prefetch();
     }
-    if (!ran_staged) {
-        if (d.ssd_stager != nullptr && d.ssd_stager->has_active_prefetch()) {
-            if (d.pool != nullptr) d.pool->idle_stop();
-            d.ssd_stager->cancel_prefetch();
-        }
-        run_batch(d.jobs_multi.data(), njobs);
-    }
+    run_batch(d.jobs_multi.data(), njobs);
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {

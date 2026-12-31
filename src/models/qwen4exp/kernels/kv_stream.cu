@@ -15,11 +15,13 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
 
 // Blocks blk, blk + nblk, ... of a copy: each copies one missed block's runs from the host copy into its slot, 16 B
 // per thread.
-__device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
+__device__ __forceinline__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nblk) {
     const int need = m.ctl[2];
     for (int k = blk; k < need; k += nblk) {
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
-        for (int a = 0; a < r.n; ++a) {
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a >= r.n) break;
             const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
             uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
             for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
@@ -27,7 +29,7 @@ __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nb
     }
 }
 
-__global__ void copy_kernel(KvStreamMap m, Runs r) {
+__global__ void copy_kernel(KvStreamMap m, const __grid_constant__ Runs r) {
     pdl_launch_dependents();
     pdl_wait();
     copy_misses(m, r, blockIdx.x, gridDim.x);
@@ -244,7 +246,7 @@ __global__ void mark_selected_history(const int32_t* __restrict__ ids, const int
     mark_selected_history_stage(ids, steps, rows, cap, past, cells_per_page, mask, col, lane, blockIdx.y, gridDim.y);
 }
 
-__device__ void copy_selected_history_stage(const Runs& planes, const ResidentRuns& res,
+__device__ __forceinline__ void copy_selected_history_stage(const Runs& planes, const ResidentRuns& res,
                                             const uint32_t* __restrict__ mask, int pages, int cells_per_page,
                                             int kv_heads, int partial, int page, int lane) {
     if (page >= pages || !(mask[page >> 5] & (1u << (page & 31)))) return;
@@ -308,7 +310,9 @@ __device__ void copy_selected_history_stage(const Runs& planes, const ResidentRu
         if (lane < 8) { kd[lane + 64] = k2; vd[lane + 64] = v2; }
         return;
     }
-    for (int plane = 0; plane < planes.n; ++plane) {
+#pragma unroll
+    for (int plane = 0; plane < 4; ++plane) {
+        if (plane >= planes.n) break;
         const int bytes = planes.len[plane];
         const uint8_t* src = (from_res ? res.src[plane] : planes.src[plane]) + src_idx * (size_t) bytes;
         uint8_t* dst = planes.dst[plane] + (size_t) page * (size_t) bytes;
@@ -342,16 +346,17 @@ __device__ void copy_selected_history_stage(const Runs& planes, const ResidentRu
     }
 }
 
-__global__ void copy_selected_history(Runs planes, ResidentRuns res, const uint32_t* __restrict__ mask, int pages,
-                                      int cells_per_page, int kv_heads, int partial) {
+__global__ void copy_selected_history(const __grid_constant__ Runs planes, const __grid_constant__ ResidentRuns res,
+                                      const uint32_t* __restrict__ mask, int pages, int cells_per_page, int kv_heads,
+                                      int partial) {
     const int lane = (int) (threadIdx.x & 31);
     const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, partial, page, lane);
 }
 
 // The marked pages that a resident slot holds: copied device to device and unmarked, one warp a page.
-__global__ void take_resident_pages(Runs planes, ResidentRuns res, uint32_t* __restrict__ mask, int pages,
-                                    int cells_per_page, int kv_heads) {
+__global__ void take_resident_pages(const __grid_constant__ Runs planes, const __grid_constant__ ResidentRuns res,
+                                    uint32_t* __restrict__ mask, int pages, int cells_per_page, int kv_heads) {
     const int lane = (int) (threadIdx.x & 31);
     const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
     if (page >= pages || res.page_table[page] < 0) return;

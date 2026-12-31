@@ -228,4 +228,22 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
                          const uint32_t* seq_src, void* stream);
 
+/// An accepted final sibling replaces one speculative row before the normal prefix commit.
+/// GDN and the indexer keep replay inputs. K/V, the head, history, hidden rows and draft taps hold outputs.
+struct ForkRows {
+    float *qkv, *h, *gate, *beta, *index, *history, *hidden;
+    uint16_t* taps;
+    float *mixed, *logits;
+    int dim, vocab;
+    int channels, heads, index_dim, history_dim, hidden_dim, tap_dim;
+    int layers, qsa, mt, first, from, to, page, kv_heads, width, nvfp4_row_bytes;   // nvfp4_row_bytes 0: the INT8 pools
+    struct Pools {
+        int8_t *k, *v;
+        uint16_t *ks, *vs;
+        uint8_t *k4, *v4;
+        const int32_t* table;
+    } pool[16];
+};
+void compact_fork(ForkRows rows, void* stream);
+
 }  // namespace basalt::kernels

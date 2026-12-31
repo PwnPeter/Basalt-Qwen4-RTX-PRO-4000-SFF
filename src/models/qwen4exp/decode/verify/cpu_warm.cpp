@@ -110,30 +110,12 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
 }
 
 // Every token's top k (softmax weights over them), summed per predicted expert only the CPU holds.
-// For RAM-resident experts, warm the single likeliest blob in CPU L3 cache; for file-backed (SSD) experts, submit
-// the top predicted misses to DecodeSsdStager for non-blocking coalesced O_DIRECT NVMe prefetching!
+// Warm the single likeliest RAM-resident blob in CPU L3 cache without issuing speculative O_DIRECT SSD reads
+// during buffered decode.
 void warm_select(CpuWarm& c) {
-    int cand[16];
-    const int nc = select_warm_candidates(c.logits.data(), c.n_tok, c.n_expert, c.k, c.res0, c.res1, cand, 16);
+    int cand[kWarmExperts];
+    const int nc = select_warm_candidates(c.logits.data(), c.n_tok, c.n_expert, c.k, c.res0, c.res1, cand, kWarmExperts);
     c.blob = nc > 0 ? c.src->resident_blob(c.layer, cand[0]) : nullptr;
-    if (c.blob != nullptr || nc <= 0 || c.ssd_stager == nullptr) return;
-    const auto io_cfg = basalt::prefill::resolve_decode_io_budget(
-        basalt::platform::ram_reserve(), /*any_file=*/true,
-        exp_flag("decode_ssd_io_mbps", -1.0), exp_flag("decode_ssd_io_burst_mib", -1.0),
-        (int) exp_flag("decode_ssd_io_threads", -1.0), (int) exp_flag("decode_ssd_prefetch", -1.0));
-    if (io_cfg.max_prefetch <= 0) return;
-    SsdExpertReq reqs[DecodeSsdStager::kMaxPrefetchSlots];
-    const int limit = std::min(io_cfg.max_prefetch, DecodeSsdStager::kMaxPrefetchSlots);
-    int m = 0;
-    for (int i = 0; i < nc && m < limit; ++i) {
-        SsdExpertReq r;
-        if (warm_resolve_ssd_extent(&c, c.layer, cand[i], r)) reqs[m++] = r;
-    }
-    if (m > 0) {
-        const auto& lay = basalt::kernels::cpu::expert_layout();
-        const size_t max_blob = (size_t) std::max<uint64_t>(lay.max_blob, lay.blob_bytes(c.layer));
-        c.ssd_stager->start_prefetch(c.layer, reqs, m, max_blob, io_cfg);
-    }
 }
 
 // 2 W jobs: jobs 0..W-1 each score a slice of the router, and the last to finish picks the expert; jobs W..2W-1 each

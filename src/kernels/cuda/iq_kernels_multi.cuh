@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 float s2[2];
                 row_dot_multi<TG, 2, true, STAGE_GRID, KC>(wr, xq, off2, 2, nb, lane, s2, s_grid);
                 tail_scale<TG>(s2, sc);
-                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
+                if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = lane == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
@@ -361,7 +361,7 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
             }
             float s2[2] = { warp_sum(s0), warp_sum(s1) };
             tail_scale<TG>(s2, sc);
-            if (lane < 2) dst[(size_t) e0 * L.n_ff + r0 + lane] = s2[lane];
+            if (lane < 2) dst[(size_t) e0 * L.n_ff + r0 + lane] = lane == 0 ? s2[0] : s2[1];
             continue;
         }
         for (int j = 0; j < 2; ++j) {

@@ -57,6 +57,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
+    if (l == 0 && v_.fork_offsets(n)) v_.fork_ready_[n] = true;
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -118,6 +119,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         pa.value = ple_side ? v_.ple_val_ : v_.z_;
         pa.history = ss.ple.hist;
         if (v_.batch_rec_) { pa.segs = v_.segb_; pa.slot_history = v_.d_ple_slots_; }
+        if (auto* dep = v_.fork_offsets(n)) pa.last_depth = dep + n - 1;
         pa.hist_snap = v_.hist_snap_; pa.scratch = v_.ple_win_; pa.T = n;
         try {
             native_ple_window(pa, ss.ple.w, cs);
@@ -200,9 +202,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.out = mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
             ma.in_place = n == 1 && v_.gdn_in_place_;
             ma.rec_flags = v_.mid_rec_flags_;
+            if (auto* dep = v_.fork_offsets(n)) ma.last_depth = dep + n - 1;
             mid_ok = mid_chain_supported(ma);
         }
     }
+    if (v_.fork_offsets(n) && !is_qsa_layer(g, l) && (!mid_ok || ma.type_q != kNativeI8Row))
+        v_.fork_ready_[n] = false;
     if (!v_.batch_rec_ && n == 1 && !is_qsa_layer(g, l)) {   // the commit passes the layers the window wrote in place
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
         const size_t gi = (size_t) gdn_idx[(size_t) l];
@@ -462,8 +467,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
                                                          (int) N, (int) g.ffn_width()));
+    const bool pair_plan = sh_pair && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n);
+    // one card's tail with its ring beside: the paired router writes the tail's plan too, and the tiles follow it
+    dm_fused = pair_plan && pk_ring && !glue_on && v_.tile_type(l) != 0 && v_.dm_->pdev < 0 && v_.dm_->xp.empty() &&
+               v_.route_prior_ == 0.0f && v_.route_tail_skip_ == 0 && v_.hits_.routing == nullptr;
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
-    sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(l);
+    sh_gate_late = sh_pair && v_.tp_sync_ == nullptr && (dm ? dm_fused : n > 1 && !comb_next(l));
+    packed_xh = false;
     if (routed) {
     } else if (router_multi) {
         try {
@@ -475,7 +485,15 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
             }
-            if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+            if (dm_fused) {
+                pa.res = v_.dm_->res0 + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.dm_->slot_off; pa.blob = (long long) v_.hits_.blob;
+                pa.dm_plan = v_.dm_->plan; pa.sh_sigmoid = sh_gate_late;
+            }
+            if (pair_plan && (route_planned || dm_fused)) {
+                pa.xh_bf16 = v_.tile_type(l) == 46;
+                packed_xh = pa.xh_bf16 || (v_.tile_type(l) == 40 && n > 1);   // (one token's NVFP4 tiles read the float rows)
+                if (packed_xh) pa.xh = v_.xh16_;
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
                                              v_.route_done_, cs);
@@ -570,7 +588,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.mode = 1;
             if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
-        if (!glue_on) dec_moe_route(ra, cs);
+        if (!glue_on && !dm_fused) dec_moe_route(ra, cs);
     } else if (route_planned) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,

@@ -19,7 +19,7 @@ namespace basalt::models::qwen4exp::serve {
 /// Drafter regime selected per slot/round:
 /// - `Block`: primary block drafter (`dmtp` when loaded, else `dflash2`).
 /// - `Mtp`: native `MTP`.
-/// - `Dflash2`: explicit plain `DFlash-2` (preferred on long non-thinking C1 and low-entropy long C2).
+/// - `Dflash2`: explicit plain `DFlash-2` (long contexts: solo text that fills its blocks, and low-entropy C2).
 enum class DrafterKind : uint8_t { Block, Mtp, Dflash2 };
 
 inline constexpr bool is_block_drafter(DrafterKind k) { return k != DrafterKind::Mtp; }
@@ -42,6 +42,7 @@ struct DrafterCaps {
     bool has_dflash2 = false;
     bool has_dmtp = true;
     bool has_mtp = true;
+    bool plain() const { return has_dflash2 && !has_dmtp; }   ///< plain DFlash-2 is the block drafter
 };
 
 /// Token IDs for `<think>`/`</think>` and `[THINK]`/`[/THINK]` extracted once at startup from `tokenizer/vocab.json`.
@@ -260,6 +261,32 @@ struct ProbeRate {
 /// A productive plain DFlash-2 block amortizes verification over the anchor plus at least three drafts.
 inline constexpr int kProductiveBlock = 4;
 
+/// Running estimate of log(MTP rate / block rate) on text that does not fill blocks. Kept tokens scatter widely from round to
+/// round, so the few rounds of one probe prove little: a comparison counts by its own noise against what is already known, and
+/// only the pooled lead moves a drafter. It outlives a request (it describes the machine and the drafters, not the text).
+struct RateLead {
+    static constexpr double kMargin = 0.02;       // MTP has to lead by this much; a tie goes back to the block
+    static constexpr double kPriorVar = 0.01;     // the two rates usually lie within a tenth of each other
+    static constexpr double kDriftVar = 0.0005;   // between two probes, so old evidence fades
+    double mean = 0.0;                            // starts at what is assumed before the first probe
+    double var = kPriorVar;
+
+    void observe(double mtp_rate, double block_rate, double noise_var) {
+        if (!(mtp_rate > 0.0 && block_rate > 0.0)) return;
+        var += kDriftVar;
+        const double gain = var / (var + std::max(0.0, noise_var));
+        mean += gain * (std::log(mtp_rate / block_rate) - mean);
+        var *= 1.0 - gain;
+    }
+    bool moves_to(DrafterKind k) const { return k == DrafterKind::Mtp ? mean > kMargin : mean < 0.0; }
+};
+
+/// Rolling mean of the tokens a drafter's rounds keep, and how far the rounds scatter around it (relative variance).
+inline void observe_yield(double& mean, double& scatter, double kept, double alpha) {
+    if (mean > 0.0) scatter += alpha * ((kept / mean - 1.0) * (kept / mean - 1.0) - scatter);
+    mean = mean == 0.0 ? kept : (1.0 - alpha) * mean + alpha * kept;
+}
+
 /// Engine-level Gate 1 concurrency + 3-way long-context arbiter v4 (calibrated on live 60W RTX PRO 4000 EXACT_512):
 /// - `C >= 4`: forces native `MTP` unconditionally.
 /// - `C == 2 && max_ctx_pos >= 32768` (`2x75K`):
@@ -269,7 +296,7 @@ inline constexpr int kProductiveBlock = 4;
 /// - `C >= 3 && max_ctx_pos >= 32768`: native `MTP`.
 /// - `C = 2..3 && max_ctx_pos < 32768` (short C2/C3): keeps productive plain DFlash-2 C2 (`block_kept >= 4`) on `Block`
 ///   without MTP excursions, excludes transition/flush spikes via `ProbeRate` & `skip_timing`, and applies exponential
-///   probe backoff (`64 -> 128 -> 256`) on dominant/repeated wins.
+///   probe backoff (`64 -> 128 -> 256`) on dominant/repeated wins; plain packs switch by the pooled `RateLead`.
 /// - `--reproducible`: deterministic policy matching the live-silicon rules above.
 struct ConcurrencyArbiter {
     static constexpr double kAlpha = 0.18;
@@ -290,6 +317,8 @@ struct ConcurrencyArbiter {
         double block_tok_ms = 0.0;
         double mtp_tok_ms = 0.0;
         double block_kept = 0.0;
+        double yield[2] = {}, scatter = 0.0;   // rolling kept tokens per slot and round (block, MTP) and their scatter
+        RateLead lead{-0.05};   // concurrent slots lean to the block
         ProbeRate probe;
         int left = kProbeLen;
         int since_probe = 0;
@@ -343,6 +372,7 @@ struct ConcurrencyArbiter {
         if (norm_used != choose(active_slots, false)) return;
 
         double& rate = (norm_used == DrafterKind::Mtp) ? b.mtp_tok_ms : b.block_tok_ms;
+        observe_yield(b.yield[norm_used == DrafterKind::Mtp], b.scatter, (double) total_kept / active_slots, kAlpha);
         if (b.phase == Phase::Locked) {
             if (valid_ms) {
                 const double cur = (double) total_kept / round_ms;
@@ -356,7 +386,14 @@ struct ConcurrencyArbiter {
             }
         }
 
-        const bool plain_c2 = active_slots == 2 && caps_.has_dflash2 && !caps_.has_dmtp;
+        const bool plain_c2 = active_slots == 2 && caps_.plain();
+        // Whether the probe that just ended moves the slots to `k`: on plain packs by the pooled lead, the other side's rate
+        // scattering by `base` of a round; elsewhere when it won the timing.
+        const auto wins = [&](DrafterKind k, bool timed_win, double base) {
+            if (!caps_.plain()) return timed_win;
+            if (b.probe.rounds > 0) b.lead.observe(b.mtp_tok_ms, b.block_tok_ms, b.scatter * (1.0 / b.probe.rounds + base));
+            return b.lead.moves_to(k);
+        };
         if (b.phase == Phase::ProbeBlock) {
             if (--b.left <= 0) {
                 b.block_kept = b.probe.rounds > 0 ? (double) b.probe.kept / (double) (b.probe.rounds * active_slots)
@@ -370,10 +407,9 @@ struct ConcurrencyArbiter {
             if (--b.left <= 0) {
                 b.phase = Phase::Locked;
                 b.since_probe = 0;
+                const bool mtp_leads = b.block_tok_ms > 0.0 && b.mtp_tok_ms >= b.block_tok_ms * kSwitchMargin;
+                b.locked = wins(DrafterKind::Mtp, mtp_leads, 1.0 / (kProbeLen - 1)) ? DrafterKind::Mtp : DrafterKind::Block;
                 b.probe = {};
-                b.locked = (b.block_tok_ms > 0.0 && b.mtp_tok_ms >= b.block_tok_ms * kSwitchMargin)
-                               ? DrafterKind::Mtp
-                               : DrafterKind::Block;
                 const double win_r = (b.locked == DrafterKind::Mtp) ? b.mtp_tok_ms : b.block_tok_ms;
                 const double lose_r = (b.locked == DrafterKind::Mtp) ? b.block_tok_ms : b.mtp_tok_ms;
                 b.probe_interval = (caps_.has_dflash2 && lose_r > 0.0 && win_r >= lose_r * kDominantMargin)
@@ -385,10 +421,11 @@ struct ConcurrencyArbiter {
             if (--b.left <= 0) {
                 b.phase = Phase::Locked;
                 b.since_probe = 0;
-                b.probe = {};
                 const double alt_rate = (b.alt == DrafterKind::Mtp) ? b.mtp_tok_ms : b.block_tok_ms;
                 const double cur_rate = (b.locked == DrafterKind::Mtp) ? b.mtp_tok_ms : b.block_tok_ms;
-                if (alt_rate > cur_rate * kSwitchMargin) {
+                const bool moved = wins(b.alt, alt_rate > cur_rate * kSwitchMargin, kAlpha / (2.0 - kAlpha));
+                b.probe = {};
+                if (moved) {
                     b.locked = b.alt;
                     b.probe_interval = kProbeEvery;
                     b.lost = 0;
@@ -427,8 +464,8 @@ struct ConcurrencyArbiter {
 
 /// Per-slot 3-gate adaptive drafter state machine v4 (`< 20 ns`/round):
 /// 1. Gate 1 (Concurrency + 3-Way Long-Ctx): `C >= 4 -> Mtp`; `C == 2 && ctx >= 32K -> Dflash2` when plain DFlash-2
-///    is loaded and `!think && !high_entropy` (`text_acc` 24-round mean with MTP recovery), else `Mtp`; solo `ctx >= 32K`
-///    outside `<think>` -> plain `Dflash2`; short `C = 2..3` delegated to `ConcurrencyArbiter`.
+///    is loaded and `!think && !high_entropy` (`text_acc` 24-round mean with MTP recovery), else `Mtp`; short `C = 2..3`
+///    delegated to `ConcurrencyArbiter`.
 /// 2. Gate 2 (Reasoning): inside `<think>`/`[THINK]` -> `Mtp`; on `</think>`/`[/THINK]` -> immediate `Block`.
 /// 3. Gate 3 (Fast 4-Round Prose Entry + Zero-Overhead Struct & Productive Block Lock + Rolling EWMA w/ Backoff):
 ///    - Clearly prose (`block_acc <= 0.48`) enters MTP probe/switch at round `4` (`kFastProseDwell = 4`), excluding
@@ -438,6 +475,9 @@ struct ConcurrencyArbiter {
 ///    - Borderline workloads keep bidirectional rolling EWMA (`+5%` hysteresis, `kMinDwell = 8`, exponential probe
 ///      backoff `32 -> 64 -> 128 -> 256` with instant shift reset, copied-window & shared-round isolation, and bounded
 ///      anchor-only empty probes).
+///    - Plain DFlash-2 packs go by yield at any context length: text that keeps fewer than `kThinBlock` tokens a block runs
+///      on `Mtp` while the pooled `RateLead` favors it, text that keeps `kProductiveBlock` there comes back, and a probe
+///      only feeds the lead.
 struct SlotArbiter {
     static constexpr double kAlpha = 0.18;          // EWMA smoothing
     static constexpr double kSwitchMargin = 1.05;   // +5% net tok/ms hysteresis
@@ -462,6 +502,7 @@ struct SlotArbiter {
     static constexpr double kLowAccInitProbe = 0.58;
     static constexpr double kHighAccInitProbe = 0.72;
     static constexpr double kAccShiftTrigger = 0.15;
+    static constexpr double kThinBlock = 3.0;       // below this yield a plain block no longer carries itself
     // Deterministic --reproducible thresholds (calibrated to 60W RTX PRO 4000: MTP wins low-acc prose, Block wins code)
     static constexpr double kReproProseToMtpAcc = 0.54;
     static constexpr double kReproCodeToBlockAcc = 0.68;
@@ -475,7 +516,10 @@ struct SlotArbiter {
     double settled_acc = 0.60;
     double text_acc = 0.60;                         // 24-round block acceptance mean for 2x75K long-context rule
     int text_n = kTextPrior, text_away = 0;         // resets after kProbeEvery rounds on MTP so 2x75K can recover
-    double block_kept = 0.0;                        // EWMA of kept tokens per solo block round
+    double block_kept = 0.0, mtp_kept = 0.0;        // EWMA of kept tokens per solo round of each drafter
+    double scatter = 0.0;                           // how far single rounds lie from it (relative variance)
+    RateLead lead[2] = {{0.015}, {0.15}};           // short contexts start near a tie, long ones lean to MTP; reset() keeps them
+    bool long_ctx = false;
     ProbeRate probe;
     int dwell = 0, since_probe = 0, probe_left = 0;
     int probe_interval = kProbeEvery;
@@ -506,7 +550,8 @@ struct SlotArbiter {
         text_acc = 0.60;
         text_n = kTextPrior;
         text_away = 0;
-        block_kept = 0.0;
+        block_kept = mtp_kept = scatter = 0.0;
+        long_ctx = false;
         probe = {};
         dwell = 0;
         since_probe = 0;
@@ -590,8 +635,8 @@ struct SlotArbiter {
         const bool empty_probe = probing && norm_used == probe_kind && window_rows == 1;
         if (window_rows == 1 && !empty_probe && !wide_series) return;
 
-        if (!copied && norm_used == DrafterKind::Block && kept > 0)
-            block_kept = (block_kept == 0.0) ? (double) kept : (1.0 - kAlpha) * block_kept + kAlpha * (double) kept;
+        if (!copied && kept > 0)
+            observe_yield(norm_used == DrafterKind::Mtp ? mtp_kept : block_kept, scatter, (double) kept, kAlpha);
 
         const bool valid_ms = !skip_timing && kept > 0 && round_ms > 0.0 && round_ms < 2000.0;
         if (!reproducible && !copied && valid_ms) {
@@ -650,18 +695,25 @@ struct SlotArbiter {
 
         if (probing && norm_used == probe_kind) {
             if (!copied && --probe_left <= 0) {
+                const int timed = probe.rounds;
                 probing = false;
                 probe = {};
                 since_probe = 0;
                 dwell = 0;
                 const double probe_rate = (probe_kind == DrafterKind::Mtp) ? mtp_tok_ms : block_tok_ms;
                 const double active_rate = (active == DrafterKind::Mtp) ? mtp_tok_ms : block_tok_ms;
-                if (!reproducible && active_rate > 0.0 && probe_rate > active_rate * kSwitchMargin) {
+                bool wins = probe_rate > active_rate * kSwitchMargin;
+                if (caps_.plain()) {
+                    if (timed > 0)
+                        lead[long_ctx].observe(mtp_tok_ms, block_tok_ms, scatter * (1.0 / timed + kAlpha / (2.0 - kAlpha)));
+                    wins = lead[long_ctx].moves_to(probe_kind);
+                }
+                if (!reproducible && active_rate > 0.0 && wins) {
                     active = probe_kind;
                     probe_interval = kProbeEvery;
                     ++switches;
                 } else {
-                    if (probe_rate > 0.0 && active_rate >= probe_rate * kDominantMargin)
+                    if (caps_.plain() || (probe_rate > 0.0 && active_rate >= probe_rate * kDominantMargin))
                         probe_interval = std::min(kMaxProbeEvery, probe_interval * 2);
                     ++rollbacks;
                 }
@@ -721,17 +773,35 @@ private:
         return probe_kind;
     }
 
+    /// Leaves for `k` without a probe.
+    void move_to(DrafterKind k) {
+        active = k;
+        dwell = 0;
+        since_probe = 0;
+        settled_acc = (k == DrafterKind::Mtp) ? mtp_acc : block_acc;
+        ++switches;
+    }
+
     DrafterKind choose_solo(bool reproducible, int64_t pos) {
         // Gate 2: Reasoning block
         if (think.in_think) return DrafterKind::Mtp;
 
-        // Long-context solo (>= 32K) outside <think>: stay directly on plain DFlash-2 with 0 MTP probes.
-        if (caps_.has_dflash2 && !caps_.has_dmtp && pos >= ConcurrencyArbiter::kLongCtxConcurrent) {
-            probing = false;
-            probe_left = 0;
-            probe = {};
-            active = DrafterKind::Block;
-            return DrafterKind::Dflash2;
+        long_ctx = pos >= ConcurrencyArbiter::kLongCtxConcurrent;
+        const DrafterKind k = choose_answer(reproducible);
+        return long_ctx && caps_.plain() && is_block_drafter(k) ? DrafterKind::Dflash2 : k;
+    }
+
+    DrafterKind choose_answer(bool reproducible) {
+        const bool plain = caps_.plain();
+        // Plain DFlash-2 packs: text that fills blocks belongs to the block drafter, the rest to the one the lead favors. The
+        // yield needs no clock and the lead is already pooled, so neither move takes a probe.
+        if (plain && !probing && dwell >= kMinDwell) {
+            const double thin_cut = long_ctx ? (double) kProductiveBlock : kThinBlock;
+            if (active == DrafterKind::Mtp && mtp_kept >= kProductiveBlock)
+                move_to(DrafterKind::Block);
+            else if (is_block_drafter(active) && !struct_locked && block_kept < thin_cut &&
+                     lead[long_ctx].moves_to(DrafterKind::Mtp))
+                move_to(DrafterKind::Mtp);
         }
 
         // Zero-overhead struct series lock: stay on Block with 0 periodic probes until <think> or acceptance drops.
@@ -747,28 +817,17 @@ private:
             probe_left = 0;
             const bool fast_prose =
                 is_block_drafter(active) && switches == 0 && dwell >= kFastProseDwell && block_acc <= kFastProseAcc;
-            if (fast_prose || (dwell >= kMinDwell && is_block_drafter(active) && block_acc <= kReproProseToMtpAcc)) {
-                active = DrafterKind::Mtp;
-                dwell = 0;
-                since_probe = 0;
-                settled_acc = mtp_acc;
-                ++switches;
-            } else if (dwell >= kMinDwell && active == DrafterKind::Mtp && mtp_acc >= kReproCodeToBlockAcc) {
-                active = DrafterKind::Block;
-                dwell = 0;
-                since_probe = 0;
-                settled_acc = block_acc;
-                ++switches;
-            }
+            if (fast_prose || (dwell >= kMinDwell && is_block_drafter(active) && block_acc <= kReproProseToMtpAcc))
+                move_to(DrafterKind::Mtp);
+            else if (dwell >= kMinDwell && active == DrafterKind::Mtp && mtp_acc >= kReproCodeToBlockAcc)
+                move_to(DrafterKind::Block);
             return active;
         }
 
         if (probing && probe_left > 0) return probe_kind;
 
         // Productive plain DFlash-2 blocks (>= 4 kept tokens/round outside low-acc prose) skip MTP probes cleanly.
-        if (caps_.has_dflash2 && !caps_.has_dmtp && is_block_drafter(active) &&
-            block_acc > kReproProseToMtpAcc && block_kept >= kProductiveBlock)
-            return active;
+        if (plain && is_block_drafter(active) && block_acc > kReproProseToMtpAcc && block_kept >= kProductiveBlock) return active;
 
         // Fast 4-round prose-to-MTP entry on unmistakably low-acceptance prose (saves 4 rounds vs kMinDwell=8).
         if (is_block_drafter(active) && mtp_tok_ms == 0.0 && dwell >= kFastProseDwell && block_acc <= kFastProseAcc) {
@@ -785,13 +844,15 @@ private:
                 const bool init_probe =
                     (mtp_tok_ms == 0.0) &&
                     (block_acc <= kLowAccInitProbe || (!caps_.has_dflash2 && block_acc >= kHighAccInitProbe));
-                const bool shift_probe = (mtp_tok_ms > 0.0) && (std::abs(block_acc - settled_acc) >= kAccShiftTrigger);
+                const bool shift_probe =
+                    !plain && (mtp_tok_ms > 0.0) && (std::abs(block_acc - settled_acc) >= kAccShiftTrigger);
                 if (shift_probe) probe_interval = kProbeEvery;
                 trigger = init_probe || shift_probe || since_probe >= probe_interval;
             } else {
                 alt = DrafterKind::Block;
-                const bool init_probe = (block_tok_ms == 0.0);
-                const bool shift_probe = (block_tok_ms > 0.0) && (std::abs(mtp_acc - settled_acc) >= kAccShiftTrigger);
+                const bool init_probe = !plain && (block_tok_ms == 0.0);
+                const bool shift_probe =
+                    !plain && (block_tok_ms > 0.0) && (std::abs(mtp_acc - settled_acc) >= kAccShiftTrigger);
                 if (shift_probe) probe_interval = kProbeEvery;
                 trigger = init_probe || shift_probe || since_probe >= probe_interval;
             }

@@ -277,7 +277,7 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
         bind_draw_bank(draw, nullptr, 0, D1, c_.top_k, q_ids_, q_p_);
     }
     kernels::candidate_path(lp_, kernels::kLogprobStride, c_.top_k, selh_, pred_, succ_, c_.rank, tok_, D1, solo_ids_, conf_, draw, s,
-                            nullptr, nullptr, pairs_, {col_of_, pred_all_, succ_all_}, draw_dev);
+                            nullptr, pair_weight_, pairs_, {col_of_, pred_all_, succ_all_}, draw_dev);
 }
 
 // Part k of a draft between two attention calls: the anchor's embedding and layer 0 up to its attention (k = 0), else
@@ -502,7 +502,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     kernels::candidate_path_slots(lp_ + kernels::kLogprobStride, kernels::kLogprobStride, c_.top_k, selh_ + c_.rank,
                                   pred_, succ_, c_.rank, tok_, D1, m_ids_ + offset, m_conf_ + offset, count,
                                   (int64_t) B * kernels::kLogprobStride, (int64_t) B * c_.rank, B, D1, s,
-                                  {col_of_, pred_all_, succ_all_}, d_draws_ + out0);
+                                  {col_of_, pred_all_, succ_all_}, d_draws_ + out0, pair_weight_);
     return draft_ok(cudaGetLastError(), err);
 }
 

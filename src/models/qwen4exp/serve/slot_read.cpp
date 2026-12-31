@@ -203,6 +203,10 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         if (r.pos == 0) {
             if (df_on) dflash2.drop_deferred(b);
             if (dm_on) dmtp.drop_deferred(b);
+        } else {   // a reply that ended on MTP left its last rows
+            const basalt::core::OnDevice on_df(0);
+            if ((df_on && !dflash2.flush_deferred(b, ver.stream(), e)) || (dm_on && !dmtp.flush_deferred(b, ver.stream(), e)))
+                return 1;
         }
     }
     if (!df_rings(b, e)) return 1;

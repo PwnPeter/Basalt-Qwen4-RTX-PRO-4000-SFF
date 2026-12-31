@@ -218,10 +218,14 @@ several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section. Single-card serving prefers it with `--drafter auto`.
-When MTP also fits, solo reasoning uses MTP. Outside reasoning, long contexts and productive blocks stay on DFlash 2.
-Short low-yield windows can trigger a timed MTP probe. The comparison excludes the first round after switching.
+When MTP also fits, solo reasoning uses MTP. Outside reasoning, text that fills its blocks stays on DFlash 2 at any context
+length. Other text uses the drafter that short timed probes found faster, in earlier requests too; until then, long contexts
+favor MTP. The comparison excludes the first round after switching.
 With file-backed experts, greedy solo windows can trim a draft tail once two widths have warm timings.
 `--reproducible` avoids timing-based decisions. The target model verifies all proposals.
+On one card with all experts resident and an INT8 or NVFP4 cache, a short DFlash 2 window can use a spare row to verify a
+second choice for one token. Both choices are evaluated at the same logical position with the usual sampling counter, and
+the one the target picks keeps its state. Sparse attention, penalties and rejection sampling keep the linear window.
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO

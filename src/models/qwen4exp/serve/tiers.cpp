@@ -2,11 +2,57 @@
 #include "basalt/models/qwen4exp/serve/record_event.hpp"
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/system.hpp"
 #include "engine.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
+// Match NVML to CUDA by bus, never by ordinal. Count a graphics/compute client just once.
+bool pressure_sample(int64_t& total, int64_t& free, int64_t& external) {
+    size_t fb = 0, tb = 0;
+    if (basalt::core::current_device_integrated() || !basalt::core::nvml_device_memory(fb, tb)) return false;
+    struct Process { unsigned pid; unsigned long long bytes; unsigned gpu_instance, compute_instance; };
+    using List = int (*)(void*, unsigned*, Process*);
+    static const auto lib = basalt::platform::DynLib::open_nvml();
+    static const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
+    static const auto compute = lib.sym<List>("nvmlDeviceGetComputeRunningProcesses_v3");
+    static const auto graphics = lib.sym<List>("nvmlDeviceGetGraphicsRunningProcesses_v3");
+    int device = 0;
+    char bus[32]{};
+    void* handle = nullptr;
+    if (!by_bus || !compute || cudaGetDevice(&device) != cudaSuccess ||
+        cudaDeviceGetPCIBusId(bus, (int) sizeof bus, device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (by_bus(bus, &handle) != 0) return false;
+    const auto self = basalt::platform::process_id();
+    Process rows[2][64]{};
+    unsigned counts[2] = {64, 64};
+    if (compute(handle, &counts[0], rows[0]) != 0) return false;
+    if (!graphics) counts[1] = 0;
+    else if (const int grc = graphics(handle, &counts[1], rows[1]); grc == 3) counts[1] = 0;   // NVML_ERROR_NOT_SUPPORTED on headless compute-only drivers
+    else if (grc != 0) return false;
+    total = (int64_t) tb;
+    free = (int64_t) fb;
+    external = 0;
+    bool seen_self = false;
+    for (int k = 0; k < 2; ++k) {
+        if (counts[k] > 64) return false;
+        for (unsigned i = 0; i < counts[k]; ++i) {
+            const auto& r = rows[k][i];
+            if (r.bytes > tb) return false;   // includes NVML_VALUE_NOT_AVAILABLE
+            if (r.pid == self) { seen_self = true; continue; }
+            if (k && std::any_of(rows[0], rows[0] + counts[0], [&](auto& c) { return r.pid == c.pid; })) continue;
+            external += (int64_t) r.bytes;
+        }
+    }
+    return seen_self;
+}
+
 bool sync_event(cudaEvent_t ev, const char* what) {
     const cudaError_t e = cudaEventSynchronize(ev);
     if (e != cudaSuccess) {
@@ -152,6 +198,48 @@ bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
 }
 
 void Engine::apply_pending(bool wait, bool exchanges) {
+    // Only the non-waiting call is a new round. Drains re-enter with wait=true.
+    if (!wait && xcache.segmented() && xcache.full_slots() > 0 && stages.empty() &&
+        !tp.active && !peer.valid() && xpeers.empty() && !basalt::core::diagnostics().zero_doorbell) {
+        auto& pressure = drive.d.pressure;
+        const auto now = Clock::now();
+        const bool busy = !reading_claims.empty() || loan_return_.state.active() || !pending.empty() ||
+            ba_job || xq_stage != 0 || (df_on && dflash2.prompt_commit_pending()) ||
+            std::any_of(pf_parts.begin(), pf_parts.end(), [](const auto& p) { return !p.lent.empty(); });
+        if (pressure.should_poll(now, !busy)) {
+            int64_t total, free, external;
+            if (!pressure_sample(total, free, external)) {
+                pressure.interrupted();
+            } else {
+                const auto sd = kv_side(0);
+                const int64_t before = xcache.slots(), full = xcache.full_slots();
+                const int64_t borrowed = std::max<int64_t>(0, full - before - pressure.yielded_slots());
+                const int64_t floor = std::max<int64_t>({8 * g.n_layers, full / 4, cache_floor_slots_side(sd)});
+                const int64_t target = pressure.evaluate(now, {total, free, external, full, borrowed, before, floor,
+                                                               xcache.full_bytes() / full});
+                if (target != before) {
+                    ahead_ready_ = false;
+                    std::string err;
+                    bool ok;
+                    if (target < before) {
+                        const int64_t pad = xcache.slot_offsets() ? basalt::core::ExpertCache::kReadPast : 0;
+                        const int64_t snapped = xcache.seg_start_below(xcache.bytes_of(target) + pad + 1);
+                        const int64_t cut = std::max(xcache.bytes_of(floor) + pad, snapped);
+                        ok = cut >= xcache.mapped_bytes() ||
+                             graph_room_side(sd, (uint64_t) (xcache.mapped_bytes() - cut), err,
+                                             "external VRAM pressure", nullptr, free, cut);
+                    } else {
+                        ok = kv_drain(err) && cache_regrow_side(sd, err);
+                    }
+                    pressure.resized(before, xcache.slots());
+                    if (!ok) {
+                        regrow_due_ = true;
+                        basalt::log::warn("basalt serve", "VRAM pressure resize: %s", err.c_str());
+                    }
+                }
+            }
+        }
+    }
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -509,13 +597,8 @@ bool Engine::xq_round() {
         xq_stage = 1;
         // Borrow idle pinned spares for 4K-aligned SSD promotions so their O_DIRECT reads overlap the current window;
         // any unaligned or excess SSD promotions fall back cleanly to the 2-slot pinned bounce ring in xq_advance().
-        if (ssd_active && !peer.valid() && src.pinned_bytes() && src.spares_free() > 0) {
-            const auto io_cfg = basalt::prefill::resolve_decode_io_budget(
-                basalt::platform::ram_reserve(), /*any_file=*/true,
-                basalt::core::exp_flag("decode_ssd_io_mbps", -1.0),
-                basalt::core::exp_flag("decode_ssd_io_burst_mib", -1.0),
-                (int) basalt::core::exp_flag("decode_ssd_io_threads", -1.0),
-                (int) basalt::core::exp_flag("decode_ssd_prefetch", -1.0));
+        if (ssd_active && drive.d.ssd_stager && !peer.valid() && src.pinned_bytes() && src.spares_free() > 0) {
+            const auto io_cfg = basalt::core::decode_io_budget();
             int staged = 0;
             for (XSwap& x : xq) {
                 if (x.xchg || !input.is_file((size_t) x.layer * g.n_expert + x.in)) continue;
@@ -524,16 +607,27 @@ bool Engine::xq_round() {
                     break;
             }
             if (staged > 0) {
-                xq_ssd_pacer_.configure(io_cfg.to_io_budget());
-                ba_thr.run([this] {
+                auto stager = drive.d.ssd_stager;
+                stager->pacer().configure(io_cfg.to_io_budget());
+                ba_thr.run([this, stager, io_cfg] {
+                    using Queue = basalt::core::DecodeReadQueue;
+                    Queue::Read reads[Queue::kDepth];
+                    SwapStage* borrowed[Queue::kDepth];
+                    int n = 0;
+                    auto flush = [&] {
+                        if (!n) return;
+                        stager->promotions.run(borrowed[0]->fd, reads, n, io_cfg, stager->pacer(),
+                            [](int) { return true; }, [&](int i, const uint8_t*, bool) { borrowed[i]->ready = true; });
+                        n = 0;
+                    };
                     for (XSwap& x : xq) {
                         auto& s = x.stage;
                         if (!s.dst) continue;
-                        const int dfd = xq_ssd_directs_.get(s.fd);
-                        if (dfd < 0) continue;
-                        xq_ssd_pacer_.pace(s.bytes);
-                        s.ready = basalt::platform::pread_all(dfd, s.dst, s.bytes, s.pos);
+                        if (n == Queue::kDepth || (n && borrowed[0]->fd != s.fd)) flush();
+                        borrowed[n] = &s;
+                        reads[n++] = {s.dst, s.pos, s.bytes};
                     }
+                    flush();
                 });
                 ba_job = true;
             }
@@ -638,7 +732,9 @@ bool Engine::xq_advance(bool wait) {
                 }
             }
             bool ssd_bounce_ready = false;
-            if (any_file_swap && max_swap_bytes > 0) {
+            auto stager = drive.d.ssd_stager;
+            basalt::prefill::DecodeIoBudgetConfig io_cfg;
+            if (any_file_swap && stager && max_swap_bytes > 0) {
                 const size_t need_bytes = basalt::core::staged_buffer_bytes(max_swap_bytes);
                 if (xq_ssd_buf_[0] == nullptr || need_bytes > xq_ssd_buf_bytes_) {
                     const basalt::core::OnDevice on0(0);
@@ -668,16 +764,11 @@ bool Engine::xq_advance(bool wait) {
                 }
                 ssd_bounce_ready = xq_ssd_buf_[0] != nullptr && xq_ssd_ev_[0] != nullptr && xq_ssd_buf_bytes_ >= need_bytes;
                 if (ssd_bounce_ready) {
-                    const auto io_cfg = basalt::prefill::resolve_decode_io_budget(
-                        basalt::platform::ram_reserve(), /*any_file=*/true,
-                        basalt::core::exp_flag("decode_ssd_io_mbps", -1.0),
-                        basalt::core::exp_flag("decode_ssd_io_burst_mib", -1.0),
-                        (int) basalt::core::exp_flag("decode_ssd_io_threads", -1.0),
-                        (int) basalt::core::exp_flag("decode_ssd_prefetch", -1.0));
-                    xq_ssd_pacer_.configure(io_cfg.to_io_budget());
+                    io_cfg = basalt::core::decode_io_budget();
+                    stager->pacer().configure(io_cfg.to_io_budget());
                 }
             }
-            auto copies = [this, pw, timing, ssd_bounce_ready] {
+            auto copies = [this, pw, timing, ssd_bounce_ready, stager, io_cfg] {
                 const basalt::core::OnDevice on0(0);
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
                 std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
@@ -704,10 +795,9 @@ bool Engine::xq_advance(bool wait) {
                             (void) cudaEventSynchronize(xq_ssd_ev_[ssd_slot]);
                             ssd_live[ssd_slot] = false;
                         }
-                        xq_ssd_pacer_.pace(bytes);
-                        const int dfd = xq_ssd_directs_.get(efd);
-                        b = basalt::core::read_staged_unbuffered(dfd, efd, xq_ssd_buf_[ssd_slot], xq_ssd_buf_bytes_,
-                                                                 eoff, bytes);
+                        basalt::core::DecodeReadQueue::Read read{xq_ssd_buf_[ssd_slot], eoff, bytes};
+                        stager->promotions.run(efd, &read, 1, io_cfg, stager->pacer(), [](int) { return true; },
+                                               [&](int, const uint8_t* ptr, bool) { b = ptr; });
                         if (b != nullptr) {
                             (void) srcp->blob(x.layer, x.in);
                             used_bounce = true;

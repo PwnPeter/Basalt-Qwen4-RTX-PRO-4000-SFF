@@ -115,6 +115,7 @@ struct DecodeIoBudgetConfig {
     int max_prefetch = kDecodeUncappedMaxPrefetch;
 
     bool active() const { return rate_bytes_per_sec > 0; }
+    bool operator==(const DecodeIoBudgetConfig&) const = default;
     IoBudgetConfig to_io_budget() const {
         IoBudgetConfig c;
         c.rate_bytes_per_sec = rate_bytes_per_sec;

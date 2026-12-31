@@ -9,9 +9,11 @@
 //   5. Deterministic `--reproducible` fallback (zero wall-clock jitter dependence)
 //   6. Zero-tax 256-row `DeferredTapRingMeta` circular ring sync (wrap, overflow gap tracking, rewind reset)
 //   7. Full end-to-end multi-regime conversation lifecycle
+//   8. Plain DFlash-2 packs: solo moves by yield and by the pooled `RateLead`, at any context length
 #include "models/qwen4exp/serve/drafter_arbiter.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -26,6 +28,7 @@ using basalt::models::qwen4exp::serve::DrafterKind;
 using basalt::models::qwen4exp::serve::file_block_rows;
 using basalt::models::qwen4exp::serve::is_block_drafter;
 using basalt::models::qwen4exp::serve::parse_think_tags_from_vocab_json;
+using basalt::models::qwen4exp::serve::RateLead;
 using basalt::models::qwen4exp::serve::SlotArbiter;
 using basalt::models::qwen4exp::serve::ThinkTagConfig;
 using basalt::models::qwen4exp::serve::ThinkTagTracker;
@@ -344,6 +347,28 @@ void test_zero_tax_deferred_tap_ring() {
     nf = ring.take_flush(fspans, ov, fp);
     check(nf == 1 && ov && fp == 44 && sim_vram[0] == 44 && sim_vram[255] == 299,
           "DeferredTapRing: oversized single push flushes exact tail [44..299]");
+
+    int64_t flushed = 0;
+    bool whole = true;
+    const auto flush_sim = [&] {
+        const int spans = ring.take_flush(fspans, ov, fp);
+        whole = whole && !ov;
+        for (int k = 0; k < spans; ++k)
+            for (int i = 0; i < fspans[k].len; ++i, ++flushed)
+                whole = whole && fspans[k].pos0 + i == flushed && sim_vram[(size_t) (fspans[k].ring_row + i)] == flushed;
+    };
+    for (cur = 0; cur < 3000;) {
+        const int n = chunks[ci++ % 8];
+        if (ring.spills(cur, n)) flush_sim();
+        push_sim(cur, n);
+        cur += n;
+    }
+    flush_sim();
+    check(whole && flushed == cur, "DeferredTapRing: flushing before a spill delivers every row once and in order");
+    check(!ring.spills(cur, 8), "DeferredTapRing: an empty ring has nothing to spill");
+    push_sim(0, 250);
+    check(!ring.spills(250, 6) && ring.spills(250, 7) && !ring.spills(40, 7),
+          "DeferredTapRing: only rows that continue the ring and no longer fit spill it");
 }
 
 void test_end_to_end_regime_lifecycle() {
@@ -702,8 +727,8 @@ void test_dflash2_regimes() {
     }
     check(a.probing, "a drop in yield reopens prose probing");
     const auto long_ctx = ConcurrencyArbiter::kLongCtxConcurrent;
-    check(a.choose(1, false, 1.0, long_ctx) == DrafterKind::Dflash2 && !a.probing,
-          "crossing the context threshold cancels a pending MTP probe");
+    check(a.choose(1, false, 1.0, long_ctx) == DrafterKind::Mtp && a.probing,
+          "a pending MTP probe runs on across the context threshold");
     ThinkTagConfig tags;
     tags.open_id = 100;
     tags.close_id = 101;
@@ -750,6 +775,133 @@ void test_dflash2_regimes() {
     check(c.choose(2, false) == DrafterKind::Mtp, "low-yield C2 still finds MTP despite a cold transition");
 }
 
+void test_rate_lead() {
+    RateLead lead;
+    lead.observe(1.2, 1.0, 0.0);
+    check(std::abs(lead.mean - std::log(1.2)) < 1e-12 && lead.moves_to(DrafterKind::Mtp),
+          "RateLead: a comparison without noise is taken as it is");
+    lead.observe(1.0, 1.25, 0.0);
+    check(lead.moves_to(DrafterKind::Block), "RateLead: the lead follows when the drafters' rates change");
+    RateLead noisy;
+    noisy.observe(1.5, 1.0, 0.25);
+    check(noisy.mean > 0.0 && !noisy.moves_to(DrafterKind::Mtp), "RateLead: one noisy comparison moves nothing");
+    for (int i = 0; i < 20; ++i) noisy.observe(1.2, 1.0, 0.25);
+    check(noisy.moves_to(DrafterKind::Mtp), "RateLead: noisy comparisons that agree add up");
+    const RateLead before = noisy;
+    noisy.observe(0.0, 1.0, 0.0);
+    noisy.observe(1.0, 0.0, 0.0);
+    check(noisy.mean == before.mean && noisy.var == before.var, "RateLead: a drafter without a rate says nothing");
+    const RateLead tie{RateLead::kMargin / 2};
+    check(!tie.moves_to(DrafterKind::Mtp) && !tie.moves_to(DrafterKind::Block), "RateLead: a tie leaves either side in place");
+}
+
+void test_plain_solo_by_yield() {
+    const DrafterCaps plain{true, false, true};
+    const auto far = ConcurrencyArbiter::kLongCtxConcurrent;
+    // One solo round on the chosen drafter: `kept` tokens from `drafts` drafts and the anchor.
+    const auto round = [](SlotArbiter& a, int64_t pos, int kept, int drafts, double ms = 14.0, bool reproducible = false) {
+        const DrafterKind k = a.choose(1, reproducible, nullptr, pos);
+        a.observe_round(k, kept, drafts, ms, reproducible, drafts + 1);
+        return k;
+    };
+
+    SlotArbiter a;
+    a.configure_caps(plain);
+    for (int r = 0; r < SlotArbiter::kMinDwell; ++r)
+        check(round(a, far, 2, 2) == DrafterKind::Dflash2, "long context: an answer starts on DFlash-2");
+    for (int r = 0; r < 2 * SlotArbiter::kMinDwell; ++r)
+        check(round(a, far, 2, 2) == DrafterKind::Mtp, "long context: text that leaves blocks thin runs on MTP");
+    check(a.switches == 1 && a.probes == 0, "long context: the move to MTP takes no probe");
+    int back = 0;
+    while (back < SlotArbiter::kMinDwell && round(a, far, 6, 7) == DrafterKind::Mtp) ++back;
+    check(back < SlotArbiter::kMinDwell && a.switches == 2 && a.probes == 0,
+          "long context: text that fills blocks returns to DFlash-2 without a probe");
+    bool held = true;
+    for (int r = 0; r < 4 * SlotArbiter::kProbeEvery; ++r) held = held && round(a, far, 6, 7) == DrafterKind::Dflash2;
+    check(held && a.probes == 0, "long context: productive blocks stay on DFlash-2 without probes");
+
+    // Moderate-yield (kept = 3 < kProductiveBlock, acc = 67%) long-context prose shifts to MTP with zero probe tax.
+    SlotArbiter mod;
+    mod.configure_caps(plain);
+    for (int r = 0; r < SlotArbiter::kMinDwell; ++r)
+        check(round(mod, far, 3, 3) == DrafterKind::Dflash2, "long context: moderate-yield starts on DFlash-2");
+    check(round(mod, far, 3, 3) == DrafterKind::Mtp && mod.switches == 1 && mod.probes == 0,
+          "long context: sub-productive yield (kept < 4) moves cleanly to MTP without a probe");
+
+    // MTP keeps being compared: a block drafter that is faster here takes the text back, for the next request too.
+    a.reset();
+    for (int r = 0; r < 8 * SlotArbiter::kProbeEvery; ++r) {
+        const DrafterKind k = a.choose(1, false, nullptr, far);
+        a.observe_round(k, 2, 2, k == DrafterKind::Mtp ? 20.0 : 14.0, false, 3);
+    }
+    check(a.active == DrafterKind::Block && a.lead[1].moves_to(DrafterKind::Block),
+          "long context: a faster DFlash-2 wins thin text back");
+    const double learned = a.lead[1].mean;
+    a.reset();
+    check(a.lead[1].mean == learned && a.lead[0].mean == SlotArbiter{}.lead[0].mean,
+          "the lead outlives a request, apart for short and long contexts");
+    int away = 0;
+    for (int r = 0; r < SlotArbiter::kProbeEvery; ++r) away += round(a, far, 2, 2) == DrafterKind::Mtp;
+    check(away == SlotArbiter::kProbeLen && a.active == DrafterKind::Block && a.switches == 0,
+          "long context: the next request keeps to what was learned but for its first probe");
+    a.reset();
+    a.lead[0].mean = 0.2;
+    for (int r = 0; r < SlotArbiter::kMinDwell; ++r) round(a, 0, 2, 2);
+    check(a.choose(1, false, nullptr, 0) == DrafterKind::Mtp && a.probes == 0,
+          "short context: a learned lead moves thin text without a probe");
+
+    // --reproducible: the same choices whatever the clock says
+    SlotArbiter fast, slow;
+    fast.configure_caps(plain);
+    slow.configure_caps(plain);
+    bool same = true;
+    int on_mtp = 0, on_block = 0;
+    for (int r = 0; r < 96; ++r) {
+        const int kept = r / 24 % 2 == 0 ? 2 : 6, drafts = kept == 2 ? 2 : 7;
+        const DrafterKind k = round(fast, far, kept, drafts, 5.0, true);
+        same = same && k == round(slow, far, kept, drafts, 400.0, true);
+        ++(k == DrafterKind::Mtp ? on_mtp : on_block);
+    }
+    check(same && on_mtp >= 24 && on_block >= 24 && fast.probes == 0,
+          "--reproducible: a long context follows the yield alone, whatever the clock says");
+
+    // Equal drafters whose rounds keep 1 to 4 tokens at random: the slot settles instead of following the luck of a probe.
+    SlotArbiter tie;
+    tie.configure_caps(plain);
+    uint32_t x = 1;
+    for (int r = 0; r < 4000; ++r) {
+        x = x * 1664525u + 1013904223u;
+        round(tie, 0, 1 + (int) (x >> 30), 3);
+    }
+    check(tie.switches <= 8 && tie.probes <= 40,
+          "short context: a noisy tie neither wanders between the drafters nor keeps probing");
+
+    // A probe that wins by less than its own scatter moves nothing, and the next one waits twice as long.
+    SlotArbiter luck;
+    luck.configure_caps(plain);
+    const int block[] = {1, 4, 2, 3}, mtp[] = {3, 4, 2, 3};
+    for (int r = 0; !luck.probing && r < SlotArbiter::kProbeEvery; ++r) round(luck, 0, block[r % 4], 3);
+    for (int kept : mtp) luck.observe_round(DrafterKind::Mtp, kept, 3, 14.0, false, 4);
+    check(luck.mtp_tok_ms > luck.block_tok_ms * SlotArbiter::kSwitchMargin && !luck.probing &&
+              luck.active == DrafterKind::Block && luck.probe_interval == 2 * SlotArbiter::kProbeEvery,
+          "short context: a lucky probe leaves the block drafter in place and doubles the wait for the next");
+}
+
+void test_plain_c2_noise() {
+    ConcurrencyArbiter c;
+    c.configure({true, false, true});
+    const int block[] = {6, 3, 8, 4}, mtp[] = {6, 7, 3, 6};
+    for (int kept : block) c.observe(2, DrafterKind::Block, kept, 30.0, false);
+    for (int kept : mtp) c.observe(2, DrafterKind::Mtp, kept, 29.0, false);
+    check(c.mtp_vs_block_ratio(2) > ConcurrencyArbiter::kSwitchMargin && c.choose(2, false) == DrafterKind::Block,
+          "C2: a probe won within its own scatter leaves the slots on the block");
+    for (int r = 0; r < 40 * ConcurrencyArbiter::kProbeEvery; ++r) {
+        const DrafterKind k = c.choose(2, false);
+        c.observe(2, k, block[r % 4], k == DrafterKind::Mtp ? 20.0 : 30.0, false);
+    }
+    check(c.choose(2, false) == DrafterKind::Mtp, "C2: a real MTP lead is found through the scatter");
+}
+
 }  // namespace
 
 int main() {
@@ -766,6 +918,9 @@ int main() {
     test_file_block_rows();
     test_block_selection();
     test_dflash2_regimes();
+    test_rate_lead();
+    test_plain_solo_by_yield();
+    test_plain_c2_noise();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -5,10 +5,10 @@
   <rect x="330" y="12" width="1" height="16" fill="#30363d"/>
   <path transform="translate(357 11) scale(0.75)" fill="#6366F1" d="M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z"/>
   <rect x="508" y="12" width="1" height="16" fill="#30363d"/>
-  <circle cx="538" cy="20" r="3" fill="#10b981"/>
+  <circle cx="538" cy="20" r="3" fill="#3fb950"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500">
     <text x="53" y="24.5" fill="#f0f6fc">RTX PRO 4000 Blackwell SFF <tspan fill="#6e7681">&#183;</tspan> <tspan fill="#8b949e">432 GB/s</tspan></text>
     <text x="384" y="24.5" fill="#f0f6fc">Qwen4 35B A3B</text>
-    <text x="550" y="24.5" fill="#f0f6fc">NVFP4 + MXFP8 SSD <tspan fill="#6e7681">&#183;</tspan> <tspan fill="#8b949e">Vision</tspan></text>
+    <text x="550" y="24.5" fill="#f0f6fc">NVFP4 + MXFP8 SSD <tspan fill="#6e7681">&#183;</tspan> <tspan fill="#58a6ff">Vision</tspan></text>
   </g>
 </svg>

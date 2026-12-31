@@ -49,6 +49,8 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
+    __shared__ float typ_score[kSelMax];
+    __shared__ int typ_idx[kSelMax];
     __shared__ float sv[32];
     __shared__ int si[32];
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
@@ -87,7 +89,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     }
     __syncthreads();   // every warp must finish reading the last pick before warp 0 transforms the list
     if (warp != 0) return;
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, typ_score, typ_idx, nullptr, query, nq, qprob);
 }
 // ---- THE SPLIT top_k.  The one-block kernel keeps a row on ONE SM and walks its logits k times.  Here a warp keeps the
 // top_k of 1,024 logits held in registers, four warps make a block of 4,096 logits that merges their lists, and a row
@@ -250,7 +252,8 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, reinterpret_cast<float*>(lists),
+                      reinterpret_cast<int*>(lists) + kSelMax, nullptr, query, nq, qprob);
 }
 
 /// **THE SPLIT IN ONE LAUNCH.**  Grid (blocks per row, rows), `kWarps` warps of `kPer` logits per lane: each block
@@ -360,7 +363,8 @@ sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* _
         if (lane == 0) { sel_ids[r] = id < n_vocab ? id : 0; sel_logit[r] = v; }
     });
     __syncwarp();
-    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, reinterpret_cast<float*>(lists),
+                      reinterpret_cast<int*>(lists) + kSelMax, nullptr, query, nq, qprob);
 }
 
 }  // namespace

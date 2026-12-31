@@ -50,31 +50,33 @@ __device__ __forceinline__ int8_t q8_1_quant_fm(const float xi, const float d, c
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 
-// conv1d over [hist(3) | x_0 .. x_t] of one channel (xv[t] = its raw projection of token t), then SiLU:
-// gdn_conv_l2_multi_kernel's expression
-template<int MAXT>
-__device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT], int t) {
-    float win[3];
-#pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = t + j;
-        win[j] = src < 3 ? hist[src] : xv[src - 3];
-    }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t];
+// Register-only 3-entry history selector (avoids local-memory spill when indexed at runtime).
+__device__ __forceinline__ float pick3(const float (&h)[3], int idx) {
+    return idx == 0 ? h[0] : (idx == 1 ? h[1] : h[2]);
+}
+
+// conv1d over [hist(3) | x_0 .. x_t] of one channel staged in shared memory (`col[r * stride]` = raw x_r), then SiLU:
+// gdn_conv_l2_multi_kernel's expression. Evaluated from t = T - 1 down to 0 so each write to `col[t * stride]` runs
+// strictly after every descendant/later token has read it.
+__device__ __forceinline__ float conv_silu_smem(const float (&hist)[3], const float (&w)[4], const float* col,
+                                                int stride, int t) {
+    const float v0 = t < 3 ? pick3(hist, t) : col[(t - 3) * stride];
+    const float v1 = t + 1 < 3 ? pick3(hist, t + 1) : col[(t - 2) * stride];
+    const float v2 = t + 2 < 3 ? pick3(hist, t + 2) : col[(t - 1) * stride];
+    const float x = col[t * stride];
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + x * w[3];
     return sum / (1.0f + __expf(-sum));
 }
 
-template<int MAXT>
-__device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT],
-                                                int t, const int32_t* par) {
+__device__ __forceinline__ float conv_silu_tree_smem(const float (&hist)[3], const float (&w)[4], const float* col,
+                                                     int stride, int t, const int32_t* par) {
     const int p1 = par[t];
     const int p2 = p1 >= 0 ? par[p1] : -1;
     const int p3 = p2 >= 0 ? par[p2] : -1;
-    const float v2 = p1 >= 0 ? xv[p1] : hist[2];
-    const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
-    const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
-    float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
+    const float v2 = p1 >= 0 ? col[p1 * stride] : hist[2];
+    const float v1 = p2 >= 0 ? col[p2 * stride] : (p1 >= 0 ? hist[2] : hist[1]);
+    const float v0 = p3 >= 0 ? col[p3 * stride] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
+    float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + col[t * stride] * w[3];
     return sum / (1.0f + __expf(-sum));
 }
 
@@ -262,61 +264,67 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #endif
     stamp(a, 2);
 
-    // ---- every load of the previous kernels' outputs, issued together
-    float xq[MAXT], xk[MAXT], xv[MAXT];
-    [[maybe_unused]] float zz[MAXT];
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        xq[t] = t < T ? a.qkv[(size_t) t * CL + lcq] : 0.0f;
-        xk[t] = t < T ? a.qkv[(size_t) t * CL + lck] : 0.0f;
-        xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
-        if constexpr (!SPLIT && !PAIR) zz[t] = t < T && rg == 0 ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
-    }
-    stamp(a, 3);
-    if (a.qkv_out != nullptr) {   // the raw channels at the full layout, for the commit
+    // ---- stage raw q/k/v directly into sm.qn / sm.kn / sm.v (zero per-thread local arrays / zero stack spills)
+    {
         const bool own_qk = rank == 0 && head < hm.nkl;
-#pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
-            if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xq[t]; a.qkv_out[(size_t) t * C + ck] = xk[t]; }
-            if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xv[t];
+        for (int t = 0; t < T; ++t) {
+            const float qv = a.qkv[(size_t) t * CL + lcq];
+            const float kv = a.qkv[(size_t) t * CL + lck];
+            sm.qn[t][tid] = qv;
+            sm.kn[t][tid] = kv;
+            if (a.qkv_out != nullptr && own_qk) {
+                a.qkv_out[(size_t) t * C + cq] = qv;
+                a.qkv_out[(size_t) t * C + ck] = kv;
+            }
+            if (rg == 1) {
+                const float vv = a.qkv[(size_t) t * CL + lcv];
+                sm.v[t][lane] = vv;
+                if (a.qkv_out != nullptr) a.qkv_out[(size_t) t * C + cv] = vv;
+            }
         }
     }
+    stamp(a, 3);
 
-    // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
-    float yq[MAXT], yk[MAXT];
+    // ---- conv + SiLU in-place over sm.qn / sm.kn / sm.v (descending t: all ancestors/predecessors have index < t)
     const bool is_tree = PAIR || SUB ? TREE : a.tree_parent != nullptr;   // SUB, the peer mixer, runs no tree windows
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        if (t >= T) break;
-        yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
-        yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
-        float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
+    const auto conv_col = [&](const float (&h)[3], const float (&w)[4], const float* col_ptr, int stride, int t) {
+        if constexpr (PAIR || SUB) {
+            if constexpr (TREE) return conv_silu_tree_smem(h, w, col_ptr, stride, t, a.tree_parent);
+            else return conv_silu_smem(h, w, col_ptr, stride, t);
+        } else {
+            return is_tree ? conv_silu_tree_smem(h, w, col_ptr, stride, t, a.tree_parent)
+                           : conv_silu_smem(h, w, col_ptr, stride, t);
+        }
+    };
+    for (int t = T - 1; t >= 0; --t) {
+        const float yq = conv_col(hq, wq, &sm.qn[0][tid], S, t);
+        const float yk = conv_col(hk, wk, &sm.kn[0][tid], S, t);
+        sm.qn[t][tid] = yq;
+        sm.kn[t][tid] = yk;
+        float sq = yq * yq, sk = yk * yk;
         for (int o = 16; o > 0; o >>= 1) {
             sq += __shfl_xor_sync(0xffffffffu, sq, o);
             sk += __shfl_xor_sync(0xffffffffu, sk, o);
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
-            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
+            const float yv = conv_col(hv, wv, &sm.v[0][lane], 32, t);
             sm.v[t][lane] = yv;
             a.h[(size_t) t * C + cv] = yv;
         }
     }
     rec_sync<SUB>();
     const bool write_qk = rank == 0 && head < hm.nkl;
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        if (t >= T) break;
+    for (int t = 0; t < T; ++t) {
         const float ssq = sm.part[0][t][0] + sm.part[0][t][1] + sm.part[0][t][2] + sm.part[0][t][3];
         const float ssk = sm.part[1][t][0] + sm.part[1][t][1] + sm.part[1][t][2] + sm.part[1][t][3];
-        yq[t] *= rsqrtf(ssq + a.eps);
-        yk[t] *= rsqrtf(ssk + a.eps);
-        sm.qn[t][tid] = yq[t];
-        sm.kn[t][tid] = yk[t];
+        const float yq = sm.qn[t][tid] * rsqrtf(ssq + a.eps);
+        const float yk = sm.kn[t][tid] * rsqrtf(ssk + a.eps);
+        sm.qn[t][tid] = yq;
+        sm.kn[t][tid] = yk;
         if (write_qk) {
-            a.h[(size_t) t * C + cq] = yq[t];
-            a.h[(size_t) t * C + ck] = yk[t];
+            a.h[(size_t) t * C + cq] = yq;
+            a.h[(size_t) t * C + ck] = yk;
         }
     }
     if (tid < T) {   // the gates, for the commit
@@ -423,26 +431,22 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         }
     }
     if constexpr (!SPLIT) {
-        if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
+        if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers + read-only qkv
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
             float* oh = a.state_out + (size_t) S * a.h_v * S;
-            const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
+            const auto last3 = [&](const float (&h)[3], int lc, int j) {   // of [h | x_0 .. x_{T-1}]
                 const int src = T + j;
-                float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
-#pragma unroll
-                for (int t = 0; t < MAXT; ++t)
-                    if (src >= 3 && t == src - 3) v = x[t];
-                return v;
+                return src < 3 ? pick3(h, src) : a.qkv[(size_t) (src - 3) * CL + lc];
             };
 #pragma unroll
             for (int j = 0; j < 3; ++j) {
                 if (rank == 0 && head < hm.nkl) {
-                    oh[cq * 3 + j] = last3(hq, xq, j);
-                    oh[ck * 3 + j] = last3(hk, xk, j);
+                    oh[cq * 3 + j] = last3(hq, lcq, j);
+                    oh[ck * 3 + j] = last3(hk, lck, j);
                 }
-                if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
+                if (rg == 1) oh[cv * 3 + j] = last3(hv, lcv, j);
             }
         }
 #if !DM_REC_NO_CLUSTERS
@@ -461,12 +465,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
         // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token
         if (rg == 0) {
-#pragma unroll
-            for (int t = 0; t < MAXT; ++t) {
-                if (t >= T) break;
+            for (int t = 0; t < T; ++t) {
                 const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
-                // Defer the paired z load to keep the state in registers.
-                const float z = PAIR ? a.z[(size_t) t * value_dim + head * S + col] : zz[t];
+                // Defer z load to rg == 0 norm pass so the recurrence state stays completely in registers.
+                const float z = a.z[(size_t) t * value_dim + head * S + col];
                 norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, z);
             }
         }

@@ -713,8 +713,20 @@ int Session::own_window(const float* chance, int n) const {
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (is_dmtp ? 0.65f : 1.0f) * (is_block ? kBlockKeep : 1.0f) * th;
-    while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
+    // On a short, resident window with a second choice, widen the primary
+    // only while its joint confidence pays for the next verification row.
+    if (solo_now() && e_.df_on && is_block && !is_dmtp && shape_index() == kA3bShape && e_.dflash2.has_alternates() &&
+        !e_.multi_gpu && !e_.solo_sp_.draw_drafts && e_.ver.can_fork(3, e_.solo_pos_ + e_.solo_kept_)) {
+        float joint = 1.0f;
+        while (T < cap && T - 1 < n) {
+            joint *= chance[T - 1];
+            if (joint < .24f + .035f * (T - 1)) break;
+            ++T;
+        }
+    } else {
+        const float threshold = (is_dmtp ? 0.65f : 1.0f) * (is_block ? kBlockKeep : 1.0f) * th;
+        while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
+    }
     if (solo_now() && is_block && e_.price_file_block()) return file_block_rows(e_.solo_rule_, chance, T);
     return T;
 }

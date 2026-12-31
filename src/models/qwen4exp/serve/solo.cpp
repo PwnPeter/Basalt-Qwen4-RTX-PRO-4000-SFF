@@ -210,6 +210,40 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
             sp.q_n = dflash2.config().top_k;
         }
     }
+    // Spend at most one unused row on a second choice. The target draws each
+    // logical position once, with the usual seed. Never branch a rejection draw.
+    const int nt = r.n_tokens;
+    int fork = 0;
+    int32_t fork_tokens[8] = {};
+    if (df_on && is_block_drafter(solo_last_drafter_) && !multi_gpu && !tp.active && !peer.valid() && shape_index() == kA3bShape &&
+        nt >= 2 && nt < 8 && r.drawn_drafts && r.row_tokens && r.tree_accepted && !r.logits && !r.next_token &&
+        !r.history_len && !sp.n_drawn && !sp.draw_drafts && !sp.row_offsets && dflash2.has_alternates() &&
+        solo_n_ >= nt - 1 && std::equal(r.tokens + 1, r.tokens + nt, solo_draft_) && ver.can_fork(nt + 1, r.pos)) {
+        float cumulative = 1.f, best = .14f;
+        for (int j = 0; j < nt - 1; ++j) {
+            float odds = 0.f;
+            const int32_t other = dflash2.second(j, odds);
+            cumulative *= solo_conf_[j];
+            if (other >= 0 && other < n_vocab && other != r.tokens[j + 1] && cumulative * odds >= best) {
+                best = cumulative * odds;
+                fork = j + 1;
+                fork_tokens[nt] = other;
+            }
+            // Later alternatives have lower observed acceptance at the same joint score.
+            // Discount only the ranking of the next sibling, leaving the target draw alone.
+            cumulative *= .9f;
+        }
+        if (fork) {
+            // Backing the requested rows may have evicted experts. Check the actual
+            // slot, since a verifier view borrows its pools but not its arena list.
+            const auto& state = slot_state(b);
+            const int64_t cells = basalt::core::session_kv_cells(state);
+            if ((cells >= 0 && cells < cells_needed(state, r.pos + nt + 1)) || !slot.experts_all_resident())
+                fork = 0;
+            else
+                std::copy_n(r.tokens, nt, fork_tokens);
+        }
+    }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
@@ -269,7 +303,15 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
     if (prioritize) loan_return_.state.begin_window(drive.d.usage);
-    const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    bool ran = ver.run(nt + (fork != 0), fork ? fork_tokens : r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e, fork);
+    solo_repair_ = 0;
+    if (fork && ran && std::equal(solo_out, solo_out + fork - 1, fork_tokens + 1) && solo_out[fork - 1] == fork_tokens[nt]) {
+        ran = !solo_early_ || dflash2.wait_early_commit(ver.stream(), e);   // it still reads the tap row the sibling replaces
+        ver.keep_fork(nt, fork);
+        solo_out[fork] = solo_out[nt];
+        *r.tree_accepted = fork;
+        if (solo_early_) solo_repair_ = fork;
+    }
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
@@ -312,6 +354,10 @@ Result Engine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+    // the early commit stored the row the accepted sibling replaced
+    if (solo_repair_ && keep > solo_repair_ &&
+        !dflash2.commit(0, sess, solo_repair_, 1, solo_pos_ + solo_repair_, ver.stream(), e))
+        return {Status::Error, e};
     if (auto_drafter) {
         const Clock::time_point now = Clock::now();
         const Clock::time_point ref = solo_round_t0_ != Clock::time_point{} ? solo_round_t0_ : solo_win_t0_;

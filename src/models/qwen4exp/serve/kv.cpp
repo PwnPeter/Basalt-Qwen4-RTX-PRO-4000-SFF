@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
@@ -372,8 +373,16 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = basalt::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
+    int64_t room = xc.mapped_bytes() >= xc.full_mapped_bytes() ? 0 :
         read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+    if (sd.idx == 0 && room > 0) {
+        const int64_t cap = drive.d.pressure.ceiling(xc.full_slots());
+        if (cap < xc.full_slots()) {
+            // grow rounds down to a segment. Stop one byte before the next slot would become usable.
+            const int64_t pad = xc.slot_offsets() ? basalt::core::ExpertCache::kReadPast : 0;
+            room = std::min(room, xc.bytes_of(cap + 1) + pad - 1 - xc.mapped_bytes());
+        }
+    }
     if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
     const int64_t before = xc.slots();
@@ -430,7 +439,46 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         }
         return pick;
     };
-    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
+    auto queue = [&](const RegrowFills& fills, std::string& ferr) {
+        auto* stage = drive.d.ssd_stager.get();
+        if (!stage || !drive.d.pressure.restoring()) return xc.refill_queued(*srcp, fills, ferr);
+        // Returning a pressure cut must not bring the evicted tail into the OS page cache.
+        RegrowFills held;
+        std::vector<basalt::core::SsdExpertReq> disk;
+        for (const auto& [id, slot] : fills) {
+            const int64_t l = id / g.n_expert, ex = id % g.n_expert;
+            int fd;
+            uint64_t pos;
+            if (srcp->file_extent(l, ex, fd, pos)) disk.push_back({slot, fd, pos, (size_t) lay.blob_size(l, ex)});
+            else held.emplace_back(id, slot);
+        }
+        if (!disk.empty()) {
+            if (!stage->configure(lay.max_blob, basalt::core::decode_io_budget())) {
+                ferr = "could not stage the pressure refill";
+                return false;
+            }
+            constexpr int width = basalt::core::DecodeSsdStager::kWaveSlots;
+            for (size_t i = 0; i < disk.size(); i += width) {
+                basalt::core::SsdExpertReq items[width];
+                const uint8_t* blobs[width];
+                const int n = (int) std::min<size_t>(width, disk.size() - i);
+                stage->start_wave(0, disk.data() + i, n, false);
+                const int got = stage->wait_wave(0, items, blobs);
+                if (got != n || std::find(blobs, blobs + n, nullptr) != blobs + n) {
+                    ferr = "short read restoring expert slots";
+                    return false;
+                }
+                for (int j = 0; j < n; ++j) {
+                    if (!xc.fill_slot_queued(items[j].expert, blobs[j], ferr, items[j].bytes)) {
+                        xc.sync_queued(ferr, true);
+                        return false;
+                    }
+                }
+                if (!xc.sync_queued(ferr, true)) return false;   // the slab may be reused after the fence
+            }
+        }
+        return held.empty() || xc.refill_queued(*srcp, held, ferr);
+    };
     auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr, /*drain_on_failure=*/true); };
     RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
@@ -816,7 +864,8 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
                                 const basalt::core::SessionState* self, int64_t keep_free, int64_t cut) {
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
-    if (kv_floor <= 0) return true;
+    // A pressure cut also applies to an explicitly segmented cache with a fixed-size KV.
+    if (kv_floor <= 0 && cut < 0) return true;
     // the side's own card, so the free memory read is that card's (side 0 is CUDA0)
     std::optional<basalt::core::OnDevice> dev_on;
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
@@ -881,7 +930,9 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     }
     // the routed experts live on CUDA0 only: a stage's side has none to move
     if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), what, e)) return false;
-    if (!xc.shrink(keep, e)) return false;
+    // A failed unmap may already have released tail segments. Retire their host entries too.
+    const bool shrunk = xc.shrink(keep, e);
+    if (!shrunk && xc.slots() == before) return false;
     const int64_t live = xc.slots();
     std::vector<int32_t> off;
     for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
@@ -895,6 +946,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         res_upload();
         relend();
     }
+    if (!shrunk) { regrow_due_ = true; return false; }
     if (sd.idx == 0 && !peer_take(off, e)) { regrow_due_ = true; return false; }
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),

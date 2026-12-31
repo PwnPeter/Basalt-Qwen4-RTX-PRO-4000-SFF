@@ -7,6 +7,8 @@
 
 namespace basalt::core {
 
+inline constexpr int kWarmExperts = 512;
+
 /// Ranks the top-`max_out` predicted next-layer CPU/SSD misses from router logits `[n_tok][n_expert]`:
 /// for each token, takes top-`k` experts (capped at 16), computes normalized softmax weights over them, accumulates
 /// weights for every expert not held on CUDA0 (`res0[e] < 0`) or peer GPU (`res1 == nullptr || res1[e] < 0`), and
@@ -16,9 +18,9 @@ inline int select_warm_candidates(const float* logits, int n_tok, int n_expert, 
                                   const int32_t* res0, const int32_t* res1,
                                   int* out_ids, int max_out) {
     if (logits == nullptr || out_ids == nullptr || n_tok <= 0 || n_expert <= 0 || k <= 0 || max_out <= 0) return 0;
-    const int NE = std::min(n_expert, 512);
+    const int NE = std::min(n_expert, kWarmExperts);
     const int K = std::min(k, std::min(16, NE));
-    float score[512] = {};
+    float score[kWarmExperts] = {};
     for (int t = 0; t < n_tok; ++t) {
         const float* lg = logits + (size_t) t * (size_t) n_expert;
         int top[16];

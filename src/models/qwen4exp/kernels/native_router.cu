@@ -21,10 +21,14 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "resident_plan.cuh"
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -267,7 +271,8 @@ __global__ void route_plan_128(const float* logits, int32_t* __restrict__ ids, f
 // Fused BF16xFP32 router+shared-gate GEMV (n_in=2048, n_expert=256, k=8, n_tok<=NT), top-8 routing, and resident plan.
 // For NT=16 (C2 batch windows T=9..16), the preloaded register weights wd[4][4] are reused across two 8-token passes
 // (zero extra weight bandwidth) followed by 4-warp plan_128. x is the launch before's output: no __restrict__, so its
-// loads stay below pdl_wait.
+// loads stay below pdl_wait. Four more blocks a row write it to p.xh beside the projection; the last projection block
+// plans, and the tile launch waits for the whole grid.
 template <int R, int NT, bool NORM, int MIN_BLOCKS>
 __launch_bounds__(256, MIN_BLOCKS)
 __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
@@ -287,6 +292,16 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
     static_assert(R == 4, "256 router rows in 64 blocks plus 1 shared-gate block");
     static_assert(NT == 1 || NT == 4 || NT == 8 || NT == 16, "instantiated for NT in {1, 4, 8, 16}");
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    if ((int) blockIdx.x > NE / R) {   // a quarter of one row
+        pdl_wait();
+        pdl_launch_dependents();
+        const int b = (int) blockIdx.x - (NE / R + 1);
+        const float* row = x + (size_t) (b / 4) * ldx + xt::xh_pair_first((b % 4) * 256 + t);
+        uint16_t* pair = p.xh + 2 * (b * 256 + t);
+        if (p.xh_bf16) *reinterpret_cast<__nv_bfloat162*>(pair) = __floats2bfloat162_rn(row[0], row[8]);
+        else *reinterpret_cast<__half2*>(pair) = __floats2half2_rn(row[0], row[8]);
+        return;
+    }
     const bool is_sh = (int) blockIdx.x == NE / R;
     const uint32_t* wb = reinterpret_cast<const uint32_t*>(is_sh ? w_sh : w_router + (size_t) blockIdx.x * R * N_IN);
     const size_t rstride = is_sh ? 0u : (size_t) (N_IN / 2);
@@ -367,7 +382,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             const int r = lane / NT_PASS, tk = tok_base + (lane % NT_PASS);
             if (NT == 1 || tk < n_tok) {
                 if (!is_sh) logits[(size_t) tk * NE + (size_t) blockIdx.x * R + r] = e;
-                else if (r == 0) sh_g[tk] = e;
+                else if (r == 0) sh_g[tk] = p.sh_sigmoid ? __fdividef(1.0f, 1.0f + __expf(-e)) : e;
             }
         }
     }
@@ -377,7 +392,7 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
         if (lane == 0) {
             uint32_t prior;
             asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(prior) : "l"(done_ctr) : "memory");
-            is_last = (prior == gridDim.x - 1u);
+            is_last = (prior == NE / R);
         }
     }
     __syncthreads();
@@ -389,34 +404,25 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             const int expert = route_row_fast<8, KT, NORM, true>(logits, ids, weights, lane, nullptr);
             const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
             if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);
-            if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {
+            const bool dm = p.dm_plan != nullptr, hit = slot >= 0;
+            const unsigned hits = __ballot_sync(0xffffffffu, hit);
+            if (!dm && hits != (1u << KT) - 1u) {
                 if (lane == 0) {
                     p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
                     if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
                 }
                 return;
             }
-            const long long capx = p.capx;
-            int32_t* counts = p.plan;
-            int32_t* start = p.plan + 4;
-            int32_t* dst = start + capx + 1;
-            int32_t* tok = dst + capx;
-            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-            unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
-            int32_t* start2 = p.plan + ptr_off + 4 * capx;
-            if (lane < KT) {
-                ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
-                start[lane] = lane;
-                dst[lane] = lane;
-                tok[lane] = 0;
+            const PlanOut o = PlanOut::of(p);
+            if (dm && lane < KT) o.kind[lane] = hit ? 0 : -1;
+            if (hit) {
+                const int g = __popc(hits & ((1u << lane) - 1u));
+                o.ptr[g] = PlanOut::slot_ptr(p, slot);
+                o.start[g] = g;
+                o.dst[g] = lane;
+                o.tok[g] = 0;
             }
-            if (lane == 0) {
-                start[KT] = KT;
-                start2[0] = KT;
-                counts[0] = KT;
-                counts[1] = KT;
-                counts[2] = 0;
-            }
+            if (lane == 0) o.finish(__popc(hits), __popc(hits), KT);
         }
     } else if constexpr (NT == 4) {
         __shared__ int32_t s_ids[32];
@@ -432,53 +438,42 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
             const int x_id = lane < n ? s_ids[lane] : -1;
             const int32_t slot = lane < n && x_id >= 0 && x_id < p.n_expert ? p.res[x_id] : -1;
             if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[x_id], 1u);
-            if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {
+            const bool dm = p.dm_plan != nullptr, hit = slot >= 0;
+            const unsigned hits = __ballot_sync(0xffffffffu, hit);
+            if (!dm && __popc(hits) != n) {
                 if (lane == 0) {
                     p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
                     if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
                 }
                 return;
             }
-            unsigned same = __ballot_sync(0xffffffffu, lane < n);
+            const PlanOut o = PlanOut::of(p);
+            if (dm && lane < n) o.kind[lane] = hit ? 0 : -1;
+            unsigned same = hits;
 #pragma unroll
             for (int bit = 0; bit < 8; ++bit) {
                 const unsigned set = __ballot_sync(0xffffffffu, (x_id >> bit) & 1);
                 same &= (x_id >> bit) & 1 ? set : ~set;
             }
-            const int first = lane < n ? __ffs(same) - 1 : 32;
-            const bool is_first = lane < n && first == lane;
+            const int first = hit ? __ffs(same) - 1 : 32;
+            const bool is_first = hit && first == lane;
             const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
             int ent = 0;
             for (int i = 0; i < 32; ++i) {
                 const int fi = __shfl_sync(0xffffffffu, first, i);
                 ent += i < n && fi < first ? 1 : 0;
             }
-            const long long capx = p.capx;
-            int32_t* counts = p.plan;
-            int32_t* start = p.plan + 4;
-            int32_t* dst = start + capx + 1;
-            int32_t* tok = dst + capx;
-            const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-            unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
-            int32_t* start2 = p.plan + ptr_off + 4 * capx;
             if (is_first) {
                 const int grp = __popc(firsts & ((1u << lane) - 1u));
-                ptr[grp] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
-                start[grp] = ent;
+                o.ptr[grp] = PlanOut::slot_ptr(p, slot);
+                o.start[grp] = ent;
             }
-            if (lane < n) {
+            if (hit) {
                 const int at = ent + __popc(same & ((1u << lane) - 1u));
-                dst[at] = lane;
-                tok[at] = lane / KT;
+                o.dst[at] = lane;
+                o.tok[at] = lane / KT;
             }
-            if (lane == 0) {
-                const int groups = __popc(firsts);
-                start[groups] = n;
-                start2[0] = n;
-                counts[0] = groups;
-                counts[1] = n;
-                counts[2] = 0;
-            }
+            if (lane == 0) o.finish(__popc(firsts), __popc(hits), n);
         }
     } else if constexpr (NT == 8) {
         __shared__ Plan64Smem<NE> s_plan;
@@ -816,7 +811,8 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
                                   int n_tok, bool norm, const ResidentPlanArgs& plan,
                                   uint32_t* done_ctr, void* stream) {
     if (!stream || n_tok < 1 || n_tok > 16 || (ldx & 1) != 0 || !x || !w_router || !w_sh || !logits || !sh_g ||
-        !ids || !weights || !plan.plan || !plan.res || !done_ctr || plan.n_expert != 256 ||
+        !ids || !weights || (plan.plan == nullptr) == (plan.dm_plan == nullptr) || !plan.res || !done_ctr ||
+        plan.n_expert != 256 || (reinterpret_cast<uintptr_t>(plan.xh) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w_router) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(w_sh) & 3u) != 0)
         basalt::throw_invalid("native_router_pair_plan_2048: invalid geometry, pointer, or alignment");
@@ -827,8 +823,8 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
               : (n_tok <= 8)
                   ? (norm ? router_pair_plan_2048_kernel<4, 8, true, 2> : router_pair_plan_2048_kernel<4, 8, false, 2>)
                   : (norm ? router_pair_plan_2048_kernel<4, 16, true, 2> : router_pair_plan_2048_kernel<4, 16, false, 2>);
-    launch_pdl(fn, dim3(65), dim3(256), 0, static_cast<cudaStream_t>(stream), x, ldx, w_router, logits, w_sh, sh_g,
-               ids, weights, n_tok, plan, done_ctr);
+    launch_pdl(fn, dim3(65 + (plan.xh ? 4 * n_tok : 0)), dim3(256), 0, static_cast<cudaStream_t>(stream), x, ldx, w_router,
+               logits, w_sh, sh_g, ids, weights, n_tok, plan, done_ctr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }

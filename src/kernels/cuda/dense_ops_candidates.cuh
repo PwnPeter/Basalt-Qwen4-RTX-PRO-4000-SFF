@@ -53,8 +53,9 @@ __device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* p
 // softmax(score / temperature) on Philox's draft stream at (seed, pos0 + p).  q gets that softmax (one-hot at the best
 // for an argmax pick), conf the best entry's share (*id and *conf: the position's outputs).  Returns the picked
 // candidate's index, -1 when the row has none.
-__device__ int candidate_pick(const float* row, const float* score, int top, int p, const CandidateDraw& draw,
-                              int32_t* id, float* conf) {
+template <class ScoreFn>
+__device__ __forceinline__ int candidate_pick_fn(const float* row, ScoreFn&& score_of, int top, int p,
+                                                 const CandidateDraw& draw, int32_t* id, float* conf) {
     int best = -1;
     int first_valid = -1;
     float best_s = -INFINITY;
@@ -62,7 +63,26 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         const int32_t ck = __float_as_int(row[2 + 2 * k]);
         if (ck < 0) continue;
         if (first_valid < 0) first_valid = k;
-        if (!isnan(score[k]) && (best < 0 || score[k] > best_s)) { best = k; best_s = score[k]; }
+        const float sk = score_of(k);
+        if (!isnan(sk) && (best < 0 || sk > best_s)) { best = k; best_s = sk; }
+    }
+    if (draw.alternate) {
+        CandidateDraw::Alternate alt{-1, 0.f};
+        if (isfinite(best_s)) {
+            float second = -INFINITY;
+            for (int k = 0; k < top; ++k) {
+                const int32_t token = __float_as_int(row[2 + 2 * k]);
+                if (k != best && token >= 0) {
+                    const float sk = score_of(k);
+                    if (sk > second) {
+                        alt.id = token;
+                        second = sk;
+                    }
+                }
+            }
+            if (alt.id >= 0) alt.ratio = expf(second - best_s);
+        }
+        draw.alternate[p] = alt;
     }
     if (draw.q_ids)
         for (int k = 0; k < top; ++k) draw.q_ids[(size_t) p * top + k] = __float_as_int(row[2 + 2 * k]);
@@ -77,8 +97,10 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
     const bool finite_best = isfinite(best_s);
     float z = 0.0f;
     if (finite_best) {
-        for (int k = 0; k < top; ++k)
-            if (score[k] > -INFINITY) z += expf(score[k] - best_s);
+        for (int k = 0; k < top; ++k) {
+            const float sk = score_of(k);
+            if (sk > -INFINITY) z += expf(sk - best_s);
+        }
     } else {
         z = 1.0f;
     }
@@ -87,15 +109,17 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         const float inv_t = 1.0f / draw.temperature;
         float zt = 0.0f;
         for (int k = 0; k < top; ++k) {
-            if (score[k] > -INFINITY)
-                zt += (score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t);
+            const float sk = score_of(k);
+            if (sk > -INFINITY)
+                zt += (sk == best_s) ? 1.0f : expf((sk - best_s) * inv_t);
         }
         const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
         float cum = 0.0f;
         bool found = false;
         for (int k = 0; k < top; ++k) {
-            const float e = score[k] > -INFINITY
-                                ? ((score[k] == best_s) ? 1.0f : expf((score[k] - best_s) * inv_t))
+            const float sk = score_of(k);
+            const float e = sk > -INFINITY
+                                ? ((sk == best_s) ? 1.0f : expf((sk - best_s) * inv_t))
                                 : 0.0f;
             if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
             cum += e;
@@ -107,6 +131,11 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
     *id = __float_as_int(row[2 + 2 * pick]);
     *conf = z > 0.0f ? 1.0f / z : 0.0f;
     return pick;
+}
+
+__device__ int candidate_pick(const float* row, const float* score, int top, int p, const CandidateDraw& draw,
+                              int32_t* id, float* conf) {
+    return candidate_pick_fn(row, [&](int k) { return score[k]; }, top, p, draw, id, conf);
 }
 
 // One block of `rank` threads walks the positions: each warp scores its candidates after the pick before (a warp sum
@@ -225,12 +254,13 @@ __device__ __forceinline__ int walk_pick(const float* __restrict__ lp_rows, int 
     const float* row = lp_rows + (size_t) p * stride;
     const bool has_prev = state < top;   // state top: no predecessor
     const float* pr = pairs + ((size_t) p * top + (has_prev ? state : 0)) * top;
-    float score[64];
-    for (int k = 0; k < top; ++k) {
-        const int32_t cand = __float_as_int(row[2 + 2 * k]);
-        score[k] = candidate_score(row, k, cand >= 0 && has_prev ? pr[k] : 0.0f, p, u_scale, c_scale);
-    }
-    return candidate_pick(row, score, top, p, draw, id, conf);
+    return candidate_pick_fn(
+        row,
+        [&](int k) {
+            const int32_t cand = __float_as_int(row[2 + 2 * k]);
+            return candidate_score(row, k, cand >= 0 && has_prev ? pr[k] : 0.0f, p, u_scale, c_scale);
+        },
+        top, p, draw, id, conf);
 }
 
 __device__ __forceinline__ void candidate_walk(const float* __restrict__ lp_rows, int stride, int top,
@@ -246,6 +276,7 @@ __device__ __forceinline__ void candidate_walk(const float* __restrict__ lp_rows
     CandidateDraw quiet = draw;
     quiet.q_ids = nullptr;
     quiet.q_p = nullptr;
+    quiet.alternate = nullptr;
     if (tid == 0) state0 = *anchor >= 0 ? 0 : top;
     for (int p0 = 0; p0 < n; p0 += chunk) {
         const int np = min(chunk, n - p0);
@@ -282,7 +313,7 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
 }
 
 // The same walk with its draw read from device memory as it runs: a captured graph's, which cannot take it as an argument.
-__global__ void __launch_bounds__(kWalkThreads) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
+__global__ void __launch_bounds__(kWalkThreads, 1) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
                                                                           const int32_t* __restrict__ anchor, int n,
                                                                           const float* __restrict__ pairs, int32_t* __restrict__ ids,
                                                                           float* __restrict__ conf, const CandidateDraw* draw,

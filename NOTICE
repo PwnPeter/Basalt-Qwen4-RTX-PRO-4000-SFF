@@ -4,21 +4,26 @@ Copyright (c) 2026 Jesús Gulfo / Basalt Contributors
 
 All custom SM 12.0a CUDA kernel and runtime optimizations for Qwen4 35B A3B
 on NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB GDDR7 ECC, 432 GB/s) — including
-the zero-tax unified `--drafter auto` Arbiter v4 (plain DFlash-2 / MTP standby
-ring, async GPU event sync, productive block locks, 2x75K recovery), 100% VRAM
-expert residency & elastic-KV budgeting, 0-ULP SM 12.0a fused kernels
-(`kHcFp8CombineColumns=8`, `native_router_pair_plan_2048` T=1..16, W8A8 head
+the zero-latency hybrid `--drafter auto` Arbiter (`DFlash-2 <-> MTP`, zero-tax
+standby MTP ring, `DeferredTapRing::spills()` hole-free context preservation,
+pooled `RateLead` yield-gated routing, spare-row second DFlash-2 choice on both
+INT8 and NVFP4 KV, productive block locks, 2x75K recovery), 100% VRAM expert
+residency & elastic-KV budgeting, 0-ULP SM 12.0a fused kernels (single-launch
+route + plan + pack + shared-expert gate, 64-thread `hc_fp8_mix` direct
+`cp.async` decode with preloaded up weights and `__reduce_max_sync`,
+`kHcFp8CombineColumns=8`, `native_router_pair_plan_2048` T=1..16, W8A8 head
 Q8 bypass, PDL-chained decode/verify, 48 MiB L2-aware GDN & INT8 prefill,
-fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention), inline
-`io_uring` GETEVENTS direct PLE streaming, lazy-load VRAM headroom (+400 MiB)
-for MXFP8 SSD offload (`IoBudgetPacer`, `HotExpertStickiness`, hybrid
-`SwapStage`, 2-stage lookahead), dual-GPU AMD + NVIDIA coexistence tuning,
-benchmarks, visual assets, and documentation in this repository — are
-Copyright (c) 2026 PwnPeter.
+fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention, and
+94 eliminated local stack frames across GDN/sampler/candidate/IQ MoE/KV copy),
+inline `io_uring` GETEVENTS direct PLE streaming, lazy-load VRAM headroom
+(+400 MiB) for MXFP8 SSD offload (`IoBudgetPacer`, `DecodeReadQueue` O_DIRECT
+VRAM promotions, buffered hot-set decode, `VramPressureController`), dual-GPU
+AMD + NVIDIA coexistence tuning, benchmarks, visual assets, and documentation
+in this repository — are Copyright (c) 2026 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
-and this NOTICE file crediting both PwnPeter and upstream Jesús Gulfo /
-Basalt Contributors.
+and this NOTICE file crediting PwnPeter, upstream Jesús Gulfo / Basalt
+Contributors, and Ryan Kojima (SmallTide).
 
 Trademarks: The NVIDIA, RTX PRO, Blackwell, AMD, and Qwen names and logos
 shown in assets/ and documentation belong to their respective owners. They
@@ -36,3 +41,29 @@ Upstream & Third-Party Credits
   including NVFP4, MXFP8, and RadixArk's DFlash-2 drafter
   (https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) are distributed
   separately under their respective licenses.
+
+- The VRAM pressure controller in include/basalt/core/vram_pressure.hpp adapts
+  SmallTide's crates/smalltide-tide/src/vram_pressure.rs
+  (https://github.com/raspy135/SmallTide).
+
+MIT License
+
+Copyright (c) 2026 Ryan Kojima
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

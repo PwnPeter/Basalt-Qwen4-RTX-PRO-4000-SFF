@@ -1,26 +1,35 @@
 // src/models/qwen4exp/decode/decode_ssd_stager.hpp - double-buffered coalesced O_DIRECT stager and speculative
 // next-layer NVMe prefetcher for CPU-missed SSD experts during decode.
-//
-// Eliminates synchronous 4 KiB mmap page faults and OS page-cache churn during MXFP8 SSD decode while keeping host
-// memory strictly bounded (~37 MiB lazy-allocated slabs ONLY when SSD-backed experts exist; 0 bytes on NVFP4) and
-// honoring DecodeIoBudgetConfig pacing for dual-GPU shared-memory coexistence.
 #pragma once
 
 #include "cpu_warm_policy.hpp"
 #include "../prefill/io_budget_pacer.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/staged_read.hpp"
-#include "basalt/platform/compiler.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <string>
+#include <utility>
 #include <thread>
 #include <vector>
 
 namespace basalt::core {
+
+inline prefill::DecodeIoBudgetConfig decode_io_budget() {
+    return basalt::prefill::resolve_decode_io_budget(
+        basalt::platform::ram_reserve(), /*any_file=*/true,
+        exp_flag("decode_ssd_io_mbps", -1.0),
+        exp_flag("decode_ssd_io_burst_mib", -1.0),
+        (int) exp_flag("decode_ssd_io_threads", -1.0),
+        (int) exp_flag("decode_ssd_prefetch", -1.0));
+}
 
 struct SsdExpertReq {
     int32_t expert = -1;
@@ -60,8 +69,8 @@ inline int coalesce_ssd_extents(SsdExpertReq* reqs, int n, size_t max_span_bytes
         sp.count = 1;
         ++i;
         while (i < n && sp.fd >= 0 && reqs[i].fd == sp.fd && reqs[i].bytes > 0 &&
-               sp.off + sp.total_bytes == reqs[i].off &&
-               sp.total_bytes + reqs[i].bytes <= max_span_bytes) {
+               reqs[i].off - sp.off == sp.total_bytes &&
+               sp.total_bytes <= max_span_bytes && reqs[i].bytes <= max_span_bytes - sp.total_bytes) {
             sp.total_bytes += reqs[i].bytes;
             ++sp.count;
             ++i;
@@ -71,10 +80,111 @@ inline int coalesce_ssd_extents(SsdExpertReq* reqs, int n, size_t max_span_bytes
     return ns;
 }
 
-/// Optional predictive next-layer context armed by Verifier before dispatching layer `l`: allows `DecodeSsdStager`
-/// to begin scoring layer `l + 1`'s 4-bit router and launching O_DIRECT prefetch reads on its idle I/O workers the
-/// instant layer `l`'s last NVMe wave finishes (overlapping layer `l + 1` NVMe I/O with both layer `l`'s final CPU
-/// matmul wave AND the GPU's inter-layer attention/router gap).
+// One queue per issuing worker. DirectFile keeps a registered file on Linux and a pread pool without io_uring.
+class DecodeReadQueue {
+public:
+    static constexpr int kDepth = prefill::kDecodeUncappedIoThreads;
+
+    struct Read {
+        uint8_t* dst;
+        uint64_t off;
+        size_t bytes;
+    };
+
+    // Reads have aligned destinations with space for both rounded ends. Even a single large extent can fill the queue.
+    template<class Wanted, class Complete>
+    int run(int fd, const Read* reads, int count, const prefill::DecodeIoBudgetConfig& cfg, prefill::IoBudgetPacer& pacer,
+             Wanted wanted, Complete complete) {
+        const int depth = std::clamp(cfg.max_io_threads, 1, kDepth);
+        if (count <= 0 || count > kDepth) return 0;
+        if (!open(fd, depth)) return 0;
+        int peak = 0;
+        const size_t burst = cfg.active() ? std::max<size_t>(kStageAlign, cfg.burst_bytes / kStageAlign * kStageAlign)
+                                          : SIZE_MAX;
+        platform::ReadRequest batch[kDepth];
+        int owner[kDepth];
+        size_t need[kDepth], remaining[kDepth];
+        int n = 0;
+        size_t total = 0;
+        auto submit = [&] {
+            pacer.pace(total);
+            std::string err;
+            const int accepted = (int) file_->submit_batch(batch, n, err);
+            peak = std::max(peak, accepted);
+            platform::Completion done[kDepth];
+            for (int left = accepted; left > 0;) {
+                const int got = file_->wait(done, left, -1);
+                if (got <= 0) {
+                    file_->close();   // drain accepted buffers before handing the slab back
+                    return false;
+                }
+                for (int j = 0; j < got; ++j) {
+                    const auto& c = done[j];
+                    if (!c.ok || c.bytes < need[c.tag]) continue;
+                    // Publish each span independently, after all its parts (in any order) have landed.
+                    const int i = owner[c.tag];
+                    remaining[i] -= need[c.tag];
+                    if (remaining[i] != 0) continue;
+                    const Read& r = reads[i];
+                    const size_t head = r.off % kStageAlign;
+                    if (!direct_) platform::advise_dontneed(fd, r.off - head, round_up_align(head + r.bytes));
+                    complete(i, r.dst + head, direct_);
+                }
+                left -= got;
+            }
+            n = 0;
+            total = 0;
+            return true;
+        };
+        for (int i = 0; i < count; ++i) {
+            const Read& r = reads[i];
+            if (!wanted(i) || !r.dst || !r.bytes || r.bytes > UINT32_MAX - 2 * kStageAlign ||
+                r.off > INT64_MAX - r.bytes) continue;
+            const size_t head = r.off % kStageAlign;
+            const size_t len = round_up_align(head + r.bytes);
+            const int parts = std::max(1, depth / count + (i < depth % count));
+            const size_t chunk = std::max<size_t>(256 << 10, round_up_align((len + parts - 1) / parts));
+            remaining[i] = head + r.bytes;
+            for (size_t pos = 0; pos < len;) {
+                const size_t take = std::min({len - pos, chunk, burst});
+                if (n == depth || total > burst - take) {
+                    if (!submit()) return peak;
+                    if (!wanted(i)) break;
+                }
+                owner[n] = i;
+                need[n] = std::min(take, head + r.bytes - pos);
+                batch[n] = {r.off - head + pos, r.dst + pos, (uint32_t) take, (uint64_t) n};
+                ++n;
+                total += take;
+                pos += take;
+            }
+        }
+        if (n) submit();
+        return peak;
+    }
+
+private:
+    bool open(int fd, int depth) {
+        std::string id, err;
+        if (fd < 0) return false;
+        // A platform without a stable identity can still reopen the supplied handle for this batch.
+        if (platform::file_identity(fd, id) && file_ && file_->is_open() && identity_ == id && depth_ == depth)
+            return true;
+        if (!file_) file_ = std::make_unique<platform::DirectFile>();
+        if (!file_->open("decode experts", err, depth, platform::FileCache::Bypass, fd)) return false;
+        identity_ = std::move(id);
+        depth_ = depth;
+        direct_ = file_->bypasses_cache();
+        return true;
+    }
+
+    std::unique_ptr<platform::DirectFile> file_;
+    std::string identity_;
+    int depth_ = 0;
+    bool direct_ = false;
+};
+
+/// The verifier publishes the current activation and the next layer's residency before dispatch.
 struct NextLayerPredict {
     using ScoreSliceFn = void (*)(void* ctx, int layer, int n_tok, const uint8_t* xq,
                                   int e0, int e1, float* logits, const std::atomic<bool>& stop);
@@ -126,6 +236,25 @@ public:
         return configure_locked(max_blob_bytes, cfg);
     }
 
+    // Only the adaptive worker issues promotions. Its queue and demand share one token bucket.
+    DecodeReadQueue promotions;
+    prefill::IoBudgetPacer& pacer() { return pacer_; }
+
+    // Only keep ids, never an address into a mapping. Demand rechecks the pages even after a hot prediction.
+    void remember_hot(int layer, const std::vector<int32_t>& ids) {
+        std::lock_guard<std::mutex> lk(api_mu_);
+        if (layer < 0 || (ids.empty() && (size_t) layer >= hot_.size())) return;
+        wait_active_done();
+        if ((size_t) layer >= hot_.size()) hot_.resize((size_t) layer + 1);
+        hot_[layer] = ids;
+    }
+
+    bool was_hot(int layer, int32_t expert) const {
+        if ((size_t) layer >= hot_.size()) return false;
+        const auto& ids = hot_[layer];
+        return std::find(ids.begin(), ids.end(), expert) != ids.end();
+    }
+
     int max_prefetch() const { return io_cfg_.max_prefetch; }
     int max_io_threads() const { return io_cfg_.max_io_threads; }
     bool configured() const { return bank_[0] != nullptr; }
@@ -142,8 +271,8 @@ public:
     }
 
     bool is_prefetching_layer(int layer) const {
-        return pre_layer_.load(std::memory_order_acquire) == layer &&
-               pre_state_.load(std::memory_order_acquire) != kPreIdle;
+        const int state = pre_state_.load(std::memory_order_acquire);
+        return (state == kPreScoring || state == kPrePublished) && pre_layer_.load(std::memory_order_acquire) == layer;
     }
 
     bool has_active_prefetch() const {
@@ -166,18 +295,20 @@ public:
                                             pre_spans_, kMaxPrefetchSlots);
         for (int i = 0; i < pre_n_items_; ++i) pre_ptrs_[i] = nullptr;
         for (int s = 0; s < pre_n_spans_; ++s) pre_span_done_[s].store(0, std::memory_order_relaxed);
-        open_directs(pre_spans_, pre_n_spans_);
         pre_layer_.store(layer, std::memory_order_release);
         pre_cancel_.store(false, std::memory_order_release);
         pre_keep_mask_.store(~uint32_t{0}, std::memory_order_release);
         pre_state_.store(kPrePublished, std::memory_order_release);
-        launch_task_locked(TaskKind::PrefetchSpans, std::min(active_io_threads(), pre_n_spans_));
+        launch_task_locked(TaskKind::PrefetchSpans, 1);
     }
 
-    /// Triggers early predictive prefetch for the armed next layer on the idle I/O workers (called right after the
-    /// final NVMe wave of layer `l` finishes reading, before CPU workers run layer `l`'s final matmul wave).
     bool trigger_armed_prefetch() {
         std::lock_guard<std::mutex> lk(api_mu_);
+        return launch_predict_locked(false);
+    }
+
+private:
+    bool launch_predict_locked(bool with_wave) {
         if (armed_.layer < 0 || armed_.score_slice == nullptr || armed_.resolve_extent == nullptr ||
             pre_bank_ == nullptr || io_cfg_.max_prefetch <= 0 || pre_cap_ <= 0)
             return false;
@@ -189,17 +320,17 @@ public:
         pre_n_items_ = 0;
         pre_n_spans_ = 0;
         score_arrive_.store(0, std::memory_order_relaxed);
-        score_done_.store(0, std::memory_order_relaxed);
         pre_layer_.store(pred_job_.layer, std::memory_order_release);
         pre_cancel_.store(false, std::memory_order_release);
         pre_keep_mask_.store(~uint32_t{0}, std::memory_order_release);
         pre_state_.store(kPreScoring, std::memory_order_release);
         const int W = active_io_threads();
-        score_workers_ = W;
-        launch_task_locked(TaskKind::PrefetchPredict, W);
+        score_workers_ = with_wave ? std::max(1, W - 1) : W;
+        launch_task_locked(with_wave ? TaskKind::WavePredict : TaskKind::PrefetchPredict, W);
         return true;
     }
 
+public:
     /// Intersects any active prefetch for `layer` against `needed_experts[0..n_needed)`, cancels unrouted prefetch
     /// spans immediately, and reports already-ready vs still-in-flight matched experts in `out`.
     void prepare_layer(int layer, const int32_t* needed_experts, int n_needed, PreparedPrefetch& out) {
@@ -285,6 +416,14 @@ public:
         pre_layer_.store(-1, std::memory_order_release);
     }
 
+    // With equal slab sizes, keep the current hits alive in the idle bank during the next prediction.
+    bool detach_hits() {
+        std::lock_guard<std::mutex> lk(api_mu_);
+        if (pre_cap_ != kWaveSlots || pre_state_.load(std::memory_order_acquire) != kPreIdle) return false;
+        std::swap(pre_bank_, bank_[1]);
+        return true;
+    }
+
     /// Cancels any active prefetch and waits until all I/O workers are idle (called at verify-window end and dtor).
     void cancel_prefetch() {
         std::lock_guard<std::mutex> lk(api_mu_);
@@ -292,7 +431,7 @@ public:
     }
 
     /// Starts a coalesced O_DIRECT wave read of up to `kWaveSlots` experts into `bank_[bank_idx & 1]`.
-    void start_wave(int bank_idx, const SsdExpertReq* reqs, int n) {
+    void start_wave(int bank_idx, const SsdExpertReq* reqs, int n, bool predict_next = true) {
         const int b = bank_idx & 1;
         std::lock_guard<std::mutex> lk(api_mu_);
         wait_active_done();
@@ -306,16 +445,16 @@ public:
         wave_n_spans_[b] = coalesce_ssd_extents(wave_items_[b], take, (size_t) take * max_blob_bytes_,
                                                 wave_spans_[b], kWaveSlots);
         for (int i = 0; i < take; ++i) wave_ptrs_[b][i] = nullptr;
-        open_directs(wave_spans_[b], wave_n_spans_[b]);
         wave_bank_idx_ = b;
-        launch_task_locked(TaskKind::Wave, std::min(active_io_threads(), wave_n_spans_[b]));
+        wave_busy_.store(true, std::memory_order_release);
+        if (!predict_next || !launch_predict_locked(true)) launch_task_locked(TaskKind::Wave, 1);
     }
 
     /// Waits for `bank_[bank_idx & 1]`'s O_DIRECT wave read to complete and returns resolved pointer for each expert.
     int wait_wave(int bank_idx, SsdExpertReq* out_items, const uint8_t** out_ptrs) {
         const int b = bank_idx & 1;
         std::lock_guard<std::mutex> lk(api_mu_);
-        wait_active_done();
+        wave_busy_.wait(true, std::memory_order_acquire);
         const int n = wave_n_items_[b];
         for (int i = 0; i < n; ++i) {
             out_items[i] = wave_items_[b][i];
@@ -330,7 +469,7 @@ public:
     uint64_t prefetch_spans_read() const { return prefetch_spans_read_.load(std::memory_order_relaxed); }
 
 private:
-    enum class TaskKind : int { None = 0, Wave = 1, PrefetchSpans = 2, PrefetchPredict = 3 };
+    enum class TaskKind : int { None = 0, Wave = 1, PrefetchSpans = 2, PrefetchPredict = 3, WavePredict = 4 };
     static constexpr int kPreIdle = 0;
     static constexpr int kPreScoring = 1;
     static constexpr int kPrePublished = 2;
@@ -341,27 +480,23 @@ private:
     }
 
     bool configure_locked(size_t max_blob_bytes, const basalt::prefill::DecodeIoBudgetConfig& cfg) {
-        if (max_blob_bytes == 0) return false;
+        if (max_blob_bytes == 0 || max_blob_bytes > UINT32_MAX - 2 * kStageAlign) return false;
+        if (configured() && max_blob_bytes <= max_blob_bytes_ && io_cfg_ == cfg) return true;
+        cancel_prefetch_locked();
         const size_t stride = basalt::core::staged_buffer_bytes(max_blob_bytes);
         const int want_pre = std::clamp(cfg.max_prefetch, 0, kMaxPrefetchSlots);
         const bool need_alloc = bank_[0] == nullptr || stride > slot_stride_ || want_pre > pre_cap_;
         if (need_alloc) {
-            wait_active_done();
-            for (int b = 0; b < 2; ++b) {
-                if (bank_[b] != nullptr) { basalt::platform::free_aligned(bank_[b]); bank_[b] = nullptr; }
-            }
-            if (pre_bank_ != nullptr) { basalt::platform::free_aligned(pre_bank_); pre_bank_ = nullptr; }
+            free_banks();
             slot_stride_ = stride;
             max_blob_bytes_ = max_blob_bytes;
             pre_cap_ = want_pre;
             for (int b = 0; b < 2; ++b) {
-                bank_[b] = (uint8_t*) basalt::platform::alloc_aligned((size_t) kWaveSlots * slot_stride_,
-                                                                      basalt::core::kStageAlign);
+                bank_[b] = (uint8_t*) platform::DirectFile::alloc_aligned((size_t) kWaveSlots * slot_stride_);
                 if (bank_[b] == nullptr) { free_banks(); return false; }
             }
             if (pre_cap_ > 0) {
-                pre_bank_ = (uint8_t*) basalt::platform::alloc_aligned((size_t) pre_cap_ * slot_stride_,
-                                                                       basalt::core::kStageAlign);
+                pre_bank_ = (uint8_t*) platform::DirectFile::alloc_aligned((size_t) pre_cap_ * slot_stride_);
                 if (pre_bank_ == nullptr) { free_banks(); return false; }
             }
         } else {
@@ -379,21 +514,15 @@ private:
 
     void free_banks() {
         for (int b = 0; b < 2; ++b) {
-            if (bank_[b] != nullptr) { basalt::platform::free_aligned(bank_[b]); bank_[b] = nullptr; }
+            if (bank_[b] != nullptr) { platform::DirectFile::free_aligned(bank_[b]); bank_[b] = nullptr; }
         }
-        if (pre_bank_ != nullptr) { basalt::platform::free_aligned(pre_bank_); pre_bank_ = nullptr; }
+        if (pre_bank_ != nullptr) { platform::DirectFile::free_aligned(pre_bank_); pre_bank_ = nullptr; }
         slot_stride_ = 0;
         pre_cap_ = 0;
     }
 
-    void open_directs(const CoalescedSpan* spans, int n_spans) {
-        for (int s = 0; s < n_spans; ++s)
-            if (spans[s].fd >= 0) (void) directs_.get(spans[s].fd);
-    }
-
     void launch_task_locked(TaskKind kind, int n_workers) {
         if (n_workers <= 0) return;
-        span_next_.store(0, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> wlk(work_mu_);
             task_kind_ = kind;
@@ -431,45 +560,49 @@ private:
         for (auto& t : workers_)
             if (t.joinable()) t.join();
         workers_.clear();
-        directs_.clear();
         free_banks();
     }
 
-    void read_span(const CoalescedSpan& sp, const SsdExpertReq* items, uint8_t* bank_base,
-                   const uint8_t** ptrs_out) {
-        if (sp.fd >= 0 && sp.total_bytes > 0) {
-            pacer_.pace(sp.total_bytes);
-            const int dfd = directs_.get(sp.fd);
-            uint8_t* dst = bank_base + (size_t) sp.first_item * slot_stride_;
-            const size_t cap = (size_t) sp.count * slot_stride_;
-            bool used_direct = false;
-            const uint8_t* base = basalt::core::read_staged_unbuffered(dfd, sp.fd, dst, cap, sp.off,
-                                                                       sp.total_bytes, &used_direct);
-            if (used_direct) direct_reads_.fetch_add(1, std::memory_order_relaxed);
-            else if (base != nullptr) buffered_fallbacks_.fetch_add(1, std::memory_order_relaxed);
-            if (sp.count > 1) coalesced_spans_.fetch_add(1, std::memory_order_relaxed);
-            for (int k = 0; k < sp.count; ++k) {
-                const int idx = sp.first_item + k;
-                ptrs_out[idx] = base != nullptr ? (base + (items[idx].off - sp.off)) : items[idx].fallback_blob;
+    void read_spans(const CoalescedSpan* spans, int ns, const SsdExpertReq* items,
+                    uint8_t* bank, const uint8_t** ptrs, bool predicting) {
+        static_assert(kMaxPrefetchSlots <= DecodeReadQueue::kDepth && kWaveSlots <= DecodeReadQueue::kDepth);
+        DecodeReadQueue::Read reads[DecodeReadQueue::kDepth]{};
+        for (int first = 0; first < ns;) {
+            const int fd = spans[first].fd;
+            int n = 0;
+            while (first + n < ns && n < DecodeReadQueue::kDepth && spans[first + n].fd == fd) {
+                const auto& sp = spans[first + n];
+                const size_t offset = (size_t) sp.first_item * slot_stride_;
+                const size_t cap = (size_t) sp.count * slot_stride_;
+                if (sp.total_bytes <= cap - kStageAlign) reads[n] = {bank + offset, sp.off, sp.total_bytes};
+                else reads[n] = {};
+                ++n;
             }
-            return;
-        }
-        for (int k = 0; k < sp.count; ++k) {
-            const int idx = sp.first_item + k;
-            ptrs_out[idx] = items[idx].fallback_blob;
+            auto wanted = [&](int i) {
+                return !predicting || (!pre_cancel_.load(std::memory_order_acquire) &&
+                    (pre_keep_mask_.load(std::memory_order_acquire) & (1u << (first + i))));
+            };
+            auto publish = [&](int i, const uint8_t* base, bool direct) {
+                const int s = first + i;
+                const auto& sp = spans[s];
+                (direct ? direct_reads_ : buffered_fallbacks_).fetch_add(1, std::memory_order_relaxed);
+                if (sp.count > 1) coalesced_spans_.fetch_add(1, std::memory_order_relaxed);
+                for (int k = 0; k < sp.count; ++k) {
+                    const int idx = sp.first_item + k;
+                    ptrs[idx] = base + (items[idx].off - sp.off);
+                }
+                if (predicting) {
+                    pre_span_done_[s].store(1, std::memory_order_release);
+                    prefetch_spans_read_.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            reader_.run(fd, reads, n, io_cfg_, pacer_, wanted, publish);
+            first += n;
         }
     }
 
     void run_prefetch_spans() {
-        for (;;) {
-            if (pre_cancel_.load(std::memory_order_acquire)) break;
-            const int s = span_next_.fetch_add(1, std::memory_order_acq_rel);
-            if (s >= pre_n_spans_) break;
-            if ((pre_keep_mask_.load(std::memory_order_acquire) & (1u << (unsigned) s)) == 0u) continue;
-            read_span(pre_spans_[s], pre_items_, pre_bank_, pre_ptrs_);
-            pre_span_done_[s].store(1, std::memory_order_release);
-            prefetch_spans_read_.fetch_add(1, std::memory_order_relaxed);
-        }
+        read_spans(pre_spans_, pre_n_spans_, pre_items_, pre_bank_, pre_ptrs_, true);
     }
 
     void run_prefetch_predict(int wid) {
@@ -480,14 +613,15 @@ private:
                               e0, e1, pre_logits_.data(), pre_cancel_);
         if (score_arrive_.fetch_add(1, std::memory_order_acq_rel) + 1 == W) {
             if (!pre_cancel_.load(std::memory_order_acquire)) {
-                int cand[16];
+                int cand[kWarmExperts];
                 const int nc = select_warm_candidates(pre_logits_.data(), pred_job_.n_tok, pred_job_.n_expert,
-                                                      pred_job_.k, pred_job_.res0, pred_job_.res1, cand, 16);
+                                                      pred_job_.k, pred_job_.res0, pred_job_.res1, cand, kWarmExperts);
                 const int limit = std::min(io_cfg_.max_prefetch, pre_cap_);
                 int m = 0;
                 for (int i = 0; i < nc && m < limit; ++i) {
                     SsdExpertReq r;
-                    if (pred_job_.resolve_extent(pred_job_.resolve_ctx, pred_job_.layer, cand[i], r) &&
+                    if (!was_hot(pred_job_.layer, cand[i]) &&
+                        pred_job_.resolve_extent(pred_job_.resolve_ctx, pred_job_.layer, cand[i], r) &&
                         r.fd >= 0 && r.bytes > 0)
                         pre_items_[m++] = r;
                 }
@@ -497,8 +631,6 @@ private:
                                                         pre_spans_, kMaxPrefetchSlots);
                     for (int i = 0; i < m; ++i) pre_ptrs_[i] = nullptr;
                     for (int s = 0; s < pre_n_spans_; ++s) pre_span_done_[s].store(0, std::memory_order_relaxed);
-                    open_directs(pre_spans_, pre_n_spans_);
-                    span_next_.store(0, std::memory_order_relaxed);
                     int expected = kPreScoring;
                     (void) pre_state_.compare_exchange_strong(expected, kPrePublished,
                                                               std::memory_order_acq_rel, std::memory_order_acquire);
@@ -512,14 +644,12 @@ private:
                 (void) pre_state_.compare_exchange_strong(expected, kPreCancelled,
                                                           std::memory_order_acq_rel, std::memory_order_acquire);
             }
-            score_done_.store(1, std::memory_order_release);
-        } else {
-            while (score_done_.load(std::memory_order_acquire) == 0) {
-                if (pre_cancel_.load(std::memory_order_acquire)) break;
-                basalt::platform::cpu_relax();
+            if (pre_state_.load(std::memory_order_acquire) == kPrePublished) {
+                // Demand owns the queue until its last completion. Scoring never holds up a wave.
+                wave_busy_.wait(true, std::memory_order_acquire);
+                run_prefetch_spans();
             }
         }
-        if (pre_state_.load(std::memory_order_acquire) == kPrePublished) run_prefetch_spans();
     }
 
     void worker_loop(int wid) {
@@ -536,14 +666,14 @@ private:
                 n_workers = task_workers_;
             }
             if (wid >= n_workers) continue;
-            if (kind == TaskKind::Wave) {
+            if (kind == TaskKind::Wave || (kind == TaskKind::WavePredict && wid == 0)) {
                 const int b = wave_bank_idx_;
-                const int ns = wave_n_spans_[b];
-                for (;;) {
-                    const int s = span_next_.fetch_add(1, std::memory_order_acq_rel);
-                    if (s >= ns) break;
-                    read_span(wave_spans_[b][s], wave_items_[b], bank_[b], wave_ptrs_[b]);
-                }
+                read_spans(wave_spans_[b], wave_n_spans_[b], wave_items_[b], bank_[b], wave_ptrs_[b], false);
+                wave_busy_.store(false, std::memory_order_release);
+                wave_busy_.notify_all();
+                if (kind == TaskKind::WavePredict && n_workers == 1) run_prefetch_predict(0);
+            } else if (kind == TaskKind::WavePredict) {
+                run_prefetch_predict(wid - 1);
             } else if (kind == TaskKind::PrefetchSpans) {
                 run_prefetch_spans();
             } else if (kind == TaskKind::PrefetchPredict) {
@@ -559,7 +689,7 @@ private:
     std::mutex api_mu_;
     basalt::prefill::DecodeIoBudgetConfig io_cfg_{};
     basalt::prefill::IoBudgetPacer pacer_{};
-    basalt::core::DirectFdCache directs_{};
+    DecodeReadQueue reader_;
 
     uint8_t* bank_[2] = {nullptr, nullptr};
     uint8_t* pre_bank_ = nullptr;
@@ -568,6 +698,7 @@ private:
     int pre_cap_ = 0;
 
     // Double-buffered wave state
+    std::atomic<bool> wave_busy_{false};
     int wave_bank_idx_ = 0;
     SsdExpertReq wave_items_[2][kWaveSlots]{};
     int wave_n_items_[2] = {0, 0};
@@ -579,6 +710,7 @@ private:
     NextLayerPredict armed_{};
     NextLayerPredict pred_job_{};
     std::vector<float> pre_logits_;
+    std::vector<std::vector<int32_t>> hot_;
     SsdExpertReq pre_items_[kMaxPrefetchSlots]{};
     int pre_n_items_ = 0;
     CoalescedSpan pre_spans_[kMaxPrefetchSlots]{};
@@ -590,7 +722,6 @@ private:
     std::atomic<bool> pre_cancel_{false};
     std::atomic<uint32_t> pre_keep_mask_{~uint32_t{0}};
     std::atomic<int> score_arrive_{0};
-    std::atomic<int> score_done_{0};
     int score_workers_ = 1;
 
     // Worker pool
@@ -600,7 +731,6 @@ private:
     TaskKind task_kind_ = TaskKind::None;
     int task_workers_ = 0;
     bool quit_ = false;
-    std::atomic<int> span_next_{0};
     std::atomic<int> active_workers_{0};
     std::mutex done_mu_;
     std::condition_variable done_cv_;

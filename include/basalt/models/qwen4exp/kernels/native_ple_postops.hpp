@@ -47,6 +47,7 @@ struct PleWindowArgs {
     const float* key = nullptr;         ///< [T][10240] projected keys
     const float* value = nullptr;       ///< [T][2560] projected values
     float* history = nullptr;           ///< solo history, advanced past the T rows
+    const int32_t* last_depth = nullptr;   ///< solo: device index of the last row's logical position (null for a chain)
     float* hist_snap = nullptr;         ///< [T][9 * 10240]: solo history after each row
     /// Segments read the slot's start history directly. Only commit writes to the slot.
     float* const* slot_history = nullptr;

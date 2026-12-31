@@ -202,7 +202,7 @@ __device__ __forceinline__ void ordered_scan(const double* a, int n, At&& at) {
 /// transformed survivors land in ts.x), publishes n_keep in ts.nk, and warp 1 then runs the temperature pass's
 /// `exp`s and its ordered prefix sums over the survivors before the pick.
 __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p, int t, int* __restrict__ out,
-                                  const int* query, int nq, float* qprob) {
+                                  float* typ_score, int* typ_idx, const int* query, int nq, float* qprob) {
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const bool mine = lane < k;
     if (warp == 1) {
@@ -218,7 +218,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
         tail_pair_sync();
         return;
     }
-    int n_keep = tail_list_filters(ts.x, ts.id, k, k, p, ts.e1);
+    int n_keep = tail_list_filters(ts.x, ts.id, k, k, p, ts.e1, typ_score, typ_idx);
     if (p.top_p < 1.0f) {
         float mx = ts.x[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, ts.x[i]);
@@ -410,7 +410,8 @@ sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __
         ts.id[lane] = r.id < n_vocab ? r.id : 0;
     }
     tail_pair_sync();
-    sampled_tail_pair(ts, k, p, tl, out, query, nq, qprob);
+    sampled_tail_pair(ts, k, p, tl, out, reinterpret_cast<float*>(&wl[0][0]),
+                      reinterpret_cast<int*>(&wl[0][0]) + kSelMax, query, nq, qprob);
 }
 
 // Sorted split for 32 < top_k <= 64: each warp holds 64 descending candidates across two Cand values per lane.
@@ -563,7 +564,8 @@ __device__ __forceinline__ void sampler_sort64_stage(int t, int block_x, int war
     sel_ids[lane + 32] = fin.hi.id < n_vocab ? fin.hi.id : 0;
     sel_logit[lane + 32] = fin.hi.v;
     __syncwarp();
-    sampled_tail_warp(sel_ids, sel_logit, k, p, tl, out, ex, nullptr, query, nq, qprob);
+    sampled_tail_warp(sel_ids, sel_logit, k, p, tl, out, ex, reinterpret_cast<float*>(&wl[0][0]),
+                      reinterpret_cast<int*>(&wl[0][0]) + kSelMax, nullptr, query, nq, qprob);
 }
 
 __global__ void __launch_bounds__(kSortWarps * 32)

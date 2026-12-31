@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/vram_pressure.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include <memory>
@@ -110,6 +111,7 @@ struct ExpertDispatch {
     /// a native pack's per-token activations (MAXT x native_act_stride()).
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> staged_jobs;
     std::vector<int16_t> job_of;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
@@ -135,6 +137,7 @@ struct ExpertDispatch {
     PeerExperts* peer = nullptr;
     /// File-backed SSD decode stager (lazy-allocated only on actual SSD misses; 0 bytes on NVFP4 / RAM tiers).
     std::shared_ptr<DecodeSsdStager> ssd_stager;
+    VramPressureController pressure;
     /// The adapters, and the one of each row of the window being dispatched (-1: the base model); null: a window of the base model's, or
     /// no adapter has factors for routed experts.
     const adapter::Bank* adapters = nullptr;

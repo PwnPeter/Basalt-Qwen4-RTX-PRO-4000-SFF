@@ -42,9 +42,10 @@ struct CommitSmem {
     float red[2][RG][32];
 };
 
-// One state item's per-thread state, held in registers while the next item's loads are in flight.
+// Pipeline token-input staging and non-blocking cache prefetch for the next state item without holding
+// two 32-float state slices (`64` regs = 256 B) live across the recurrence loop (zero stack spills).
 struct CommitPre {
-    float s[RPG];
+    uint8_t staged = 0;
 };
 
 template <int MAXT>
@@ -75,44 +76,53 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
     const size_t row_stride = (size_t) a.h_v * S;
     if (l >= 1) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) p.s[r] = __ldcs(base + r * row_stride);
+        for (int r = 0; r < RPG; ++r) asm volatile("prefetch.global.L2 [%0];" ::"l"(base + r * row_stride));
     } else {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) asm volatile("prefetch.global.L1 [%0];" ::"l"(base + r * row_stride));
     }
+    p.staged = 1;
 }
 
 // The step-commit math (gdn_step_commit_block) reading token inputs from smem[buf] (caller synchronizes after load).
 template <int MAXT>
-__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p,
+__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& /*p*/,
                                                CommitSmem<MAXT>& smem, int buf) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const int col_local = threadIdx.x, rg = threadIdx.y;
     const int col = cblk * 32 + col_local;
+    float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+    float s[RPG];
+    if (l >= 1) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = __ldcs(base + r * row_stride);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
         const float gt = __expf(smem.sg[buf][t]);
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(p.s[r], smem.sk[buf][t][rg * RPG + r], kv);
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], smem.sk[buf][t][rg * RPG + r], kv);
         smem.red[t & 1][rg][col_local] = kv;
         __syncthreads();
         const float kv_col = smem.red[t & 1][0][col_local] + smem.red[t & 1][1][col_local] +
                              smem.red[t & 1][2][col_local] + smem.red[t & 1][3][col_local];
         const float delta = (smem.sv[buf][t][col_local] - gt * kv_col) * smem.sb[buf][t];
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], smem.sk[buf][t][rg * RPG + r] * delta);
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(gt, s[r], smem.sk[buf][t][rg * RPG + r] * delta);
     }
-    float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
-    const size_t row_stride = (size_t) a.h_v * S;
     if (l >= 1) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) __stcs(base + r * row_stride, p.s[r]);
+        for (int r = 0; r < RPG; ++r) __stcs(base + r * row_stride, s[r]);
     } else {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
 

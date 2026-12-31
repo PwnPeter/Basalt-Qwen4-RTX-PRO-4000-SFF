@@ -78,6 +78,8 @@ bool Dflash2Drafter::defer_taps(int sess, int row0, int n, int64_t pos, cudaStre
         return false;
     }
     DeferredTapBuf& d = deferred_[(size_t) sess];
+    // A hole in the rings' window would keep the drafts off their graphs long after MTP hands back.
+    if (d.meta.spills(pos, n) && !flush_deferred(sess, s, err)) return false;
     const int64_t ld = tap_ld();
     if (d.buf == nullptr) {
         bool ok = true;

@@ -49,14 +49,14 @@ size_t candidate_path_pair_floats(int n, int top) { return (size_t) n * top * to
 void candidate_path_slots(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred,
                           const uint16_t* succ, int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, int nslots,
                           int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot, void* stream,
-                          const SelectorRows& sel, const CandidateDraw* draws) {
+                          const SelectorRows& sel, const CandidateDraw* draws, const float* c_scale) {
     if (n <= 0 || nslots <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path_slots: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
     candidate_path_kernel<<<nslots, rank, 0, (cudaStream_t) stream>>>(
-        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, nullptr, lp_slot, h_slot,
+        lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, CandidateDraw{}, nullptr, c_scale, lp_slot, h_slot,
         anchor_slot, out_slot, sel, draws);
     check("candidate_path_slots");
 }
@@ -78,6 +78,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     __shared__ int32_t node_tok[32];
     __shared__ int32_t node_par[32];
     __shared__ int32_t node_dep[32];
+    __shared__ uint32_t node_mask[32];
     __shared__ int32_t expand_tok;
     __shared__ int32_t expand_dep;
     __shared__ float expand_base;
@@ -203,14 +204,13 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
 
     if (r == 0) {
         out->n_nodes = n_nodes;
-        uint32_t m[32];
         for (int i = 0; i < n_nodes; ++i) {
             out->tokens[i] = node_tok[i];
             out->parent[i] = node_par[i];
             out->depth[i] = node_dep[i];
             out->edge_p[i] = node_edge_p[i];
-            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
-            out->mask[i] = m[i];
+            node_mask[i] = (i == 0) ? 1u : (node_mask[node_par[i]] | (1u << i));
+            out->mask[i] = node_mask[i];
         }
     }
 }
@@ -230,6 +230,7 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     __shared__ int32_t node_par[32];
     __shared__ int32_t node_dep[32];
     __shared__ int32_t node_k[32];   // a node's candidate in its row (the anchor's: 0)
+    __shared__ uint32_t node_mask[32];
     const int lane = threadIdx.x;
     const int32_t a0 = *anchor;
 
@@ -305,14 +306,13 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     }
     if (lane == 0) {
         out->n_nodes = n_nodes;
-        uint32_t m[32];
         for (int i = 0; i < n_nodes; ++i) {
             out->tokens[i] = node_tok[i];
             out->parent[i] = node_par[i];
             out->depth[i] = node_dep[i];
             out->edge_p[i] = node_edge_p[i];
-            m[i] = (i == 0) ? 1u : (m[node_par[i]] | (1u << i));
-            out->mask[i] = m[i];
+            node_mask[i] = (i == 0) ? 1u : (node_mask[node_par[i]] | (1u << i));
+            out->mask[i] = node_mask[i];
         }
     }
 }

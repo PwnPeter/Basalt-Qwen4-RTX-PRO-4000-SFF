@@ -217,7 +217,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                         float s2[2];
                         row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
                         tail_scale<TD>(s2, sc);
-                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = lane == 0 ? s2[0] : s2[1];
                     } else {
                         int off[GRP_NC];
 #pragma unroll
@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                     float s2[2];
                     row_dot_multi<TD, 2, true, false, KC>(wr, hq, off2, 2, nb, lane, s2);
                     tail_scale<TD>(s2, sc);
-                    if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                    if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = lane == 0 ? s2[0] : s2[1];
                 } else {
                     int off[GRP_NC];
 #pragma unroll

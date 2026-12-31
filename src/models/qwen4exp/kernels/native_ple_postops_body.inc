@@ -280,10 +280,12 @@ __device__ __forceinline__ void ple_win_rows_dev(const PleWinRows& a, int h, int
     }
 }
 __global__ void __launch_bounds__(1024) ple_win_rows_kernel(PleWinRows a) { ple_win_rows_dev(a, blockIdx.x, blockIdx.y); }
-// Segments leave normalized rows for commit. A solo window also saves every prefix and advances its own history.
+// Segments leave normalized rows for commit. A solo window also saves every prefix and advances its own history;
+// its last row may be a sibling of row *depth, which starts from the history before that row.
 template <bool Solo>
 __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, const float* normalized,
-                                                 const uint16_t* weights, float* history, float* snap, int T, int c) {
+                                                 const uint16_t* weights, float* history, float* snap, int T, int c,
+                                                 const int32_t* depth = nullptr) {
     if (c >= D) return;
     ple_detail::History hist;
     static_assert(sizeof(hist.x) == HISTORY * sizeof(float));
@@ -292,7 +294,13 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     for (int r = 0; r < HISTORY; ++r) hist.x[r] = history[size_t(c) * HISTORY + r];
 #pragma unroll
     for (int k = 0; k < 4; ++k) wk[k] = __half2float(__ushort_as_half(weights[c * 4 + k]));
+    const int branch = Solo && depth ? *depth : T - 1;
+    ple_detail::History parent = hist;
     for (int t = 0; t < T; ++t) {
+        if constexpr (Solo) {
+            if (t == branch) parent = hist;
+            if (t == T - 1) hist = parent;
+        }
         const size_t i = size_t(t) * D + c;
         const float current = normalized[i];
         float sum = __fmul_rn(hist.x[0], wk[0]);
@@ -313,8 +321,9 @@ __device__ __forceinline__ void ple_win_conv_dev(float* R, const float* gated, c
     }
 }
 __global__ void __launch_bounds__(128) ple_win_conv_kernel(float* R, const float* gated, const float* normalized,
-                                                          const uint16_t* weights, float* history, float* snap, int T) {
-    ple_win_conv_dev<true>(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x);
+                                                          const uint16_t* weights, float* history, float* snap, int T,
+                                                          const int32_t* depth) {
+    ple_win_conv_dev<true>(R, gated, normalized, weights, history, snap, T, blockIdx.x * blockDim.x + threadIdx.x, depth);
 }
 
 __global__ void __launch_bounds__(128) ple_win_conv_seg_kernel(float* R, const float* gated, const float* normalized,
@@ -389,7 +398,8 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
         ple_win_conv_seg_kernel<<<dim3(D / 128, unsigned(a.T)), 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16,
                                                                               a.slot_history, a.segs);
     else
-        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T);
+        ple_win_conv_kernel<<<D / 128, 128, 0, st>>>(a.R, r.gated, r.normalized, w.conv1d_f16, a.history, a.hist_snap, a.T,
+                                                     a.last_depth);
     launch_check();
 }
 

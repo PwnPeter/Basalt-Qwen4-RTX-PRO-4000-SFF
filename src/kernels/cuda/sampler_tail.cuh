@@ -95,7 +95,7 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
 // is not a prefix of the list, so its tokens are moved to the front of x / ids, in their list order.
 // xtc is not here: koboldcpp runs it after the temperature step, on that step's probabilities.
 __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int n_keep, const SamplerParams& p,
-                                                 double* scr) {
+                                                 double* scr, float* typ_score, int* typ_idx) {
     const int lane = (int) (threadIdx.x & 31);
     auto softmax_into = [&](int n) {
         float mx = x[0];
@@ -137,35 +137,34 @@ __device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int 
         __syncwarp();
     }
     if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
+        static_assert(kSelMax <= 64, "typical_p kept bitmask covers up to 64 candidates");
         softmax_into(n_keep);
         if (lane == 0) {
             double entropy = 0.0;
             for (int i = 0; i < n_keep; ++i) entropy += -(double) scr[i] * ::log((double) scr[i]);
-            float score[64];
-            int idx[64];
             for (int i = 0; i < n_keep; ++i) {
-                score[i] = fabsf(-logf((float) scr[i]) - (float) entropy);
-                idx[i] = i;
+                typ_score[i] = fabsf(-logf((float) scr[i]) - (float) entropy);
+                typ_idx[i] = i;
             }
             for (int i = 1; i < n_keep; ++i) {              // insertion sort by score, ascending
-                const float s = score[i];
-                const int d = idx[i];
+                const float s = typ_score[i];
+                const int d = typ_idx[i];
                 int j = i - 1;
-                while (j >= 0 && score[j] > s) { score[j + 1] = score[j]; idx[j + 1] = idx[j]; --j; }
-                score[j + 1] = s;
-                idx[j + 1] = d;
+                while (j >= 0 && typ_score[j] > s) { typ_score[j + 1] = typ_score[j]; typ_idx[j + 1] = typ_idx[j]; --j; }
+                typ_score[j + 1] = s;
+                typ_idx[j + 1] = d;
             }
             float cum = 0.0f;
             int last = n_keep;
             for (int i = 0; i < n_keep; ++i) {
-                cum += (float) scr[idx[i]];
+                cum += (float) scr[typ_idx[i]];
                 if (cum > p.typical_p && (p.min_keep == 0 || i >= p.min_keep - 1)) { last = i + 1; break; }
             }
-            bool kept[64] = {};
-            for (int i = 0; i < last; ++i) kept[idx[i]] = true;
+            uint64_t kept_mask = 0ull;
+            for (int i = 0; i < last; ++i) kept_mask |= 1ull << typ_idx[i];
             int j = 0;                                     // the kept tokens, in their list order, to the front
             for (int i = 0; i < n_keep; ++i)
-                if (kept[i]) { x[j] = x[i]; ids[j] = ids[i]; ++j; }
+                if ((kept_mask >> i) & 1ull) { x[j] = x[i]; ids[j] = ids[i]; ++j; }
             n_keep = j;
         }
         n_keep = __shfl_sync(kFullMask, n_keep, 0);
@@ -266,10 +265,11 @@ __device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const Samp
 /// /// written after the pick, which it does not touch.
 template <bool kProb = false>
 __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const SamplerParams& p, int t,
-                                  int* __restrict__ out, double* ex, float* prob_out = nullptr,
-                                  const int* query = nullptr, int nq = 0, float* qprob = nullptr) {
+                                  int* __restrict__ out, double* ex, float* typ_score, int* typ_idx,
+                                  float* prob_out = nullptr, const int* query = nullptr, int nq = 0,
+                                  float* qprob = nullptr) {
     const int lane = (int) (threadIdx.x & 31);
-    int n_keep = tail_list_filters(sel_logit, sel_ids, k, k, p, ex);
+    int n_keep = tail_list_filters(sel_logit, sel_ids, k, k, p, ex, typ_score, typ_idx);
     if (p.top_p < 1.0f) {
         float mx = sel_logit[0];
         for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);

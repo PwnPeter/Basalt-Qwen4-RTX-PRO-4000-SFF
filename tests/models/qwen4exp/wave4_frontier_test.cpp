@@ -263,6 +263,51 @@ void test_decode_ssd_stager_end_to_end() {
         return p != nullptr && std::memcmp(p, truth.data() + kBaseOff + (size_t) e * kBlobBytes, kBlobBytes) == 0;
     };
 
+    {
+        using Queue = basalt::core::DecodeReadQueue;
+        using File = basalt::platform::DirectFile;
+        const auto dual = basalt::prefill::resolve_decode_io_budget(87040ull << 20, true);
+        basalt::prefill::IoBudgetPacer pacer;
+        pacer.configure(dual.to_io_budget());
+        Queue queue;
+        auto* slab = (uint8_t*) File::alloc_aligned(basalt::core::staged_buffer_bytes(truth.size()));
+        check(slab != nullptr, "decode queue allocates an aligned slab");
+        if (!slab) return;
+        Queue::Read read{slab, kBaseOff, truth.size() - kBaseOff};
+        int published = 0;
+        auto publish = [&](int, const uint8_t* data, bool) {
+            ++published;
+            check(!std::memcmp(data, truth.data() + kBaseOff, truth.size() - kBaseOff),
+                  "split completions reconstruct exact bytes with short EOF padding");
+        };
+        auto wanted = [](int) { return true; };
+        check(queue.run(cleanup.fd, &read, 1, dual, pacer, wanted, publish) == 4 && published == 1,
+              "one large extent fills the four-deep dual-host queue");
+        check(pacer.paced_ops() == 1 && pacer.paced_bytes() == basalt::core::round_up_align(truth.size()),
+              "one debit for the entire batch including head and tail padding");
+        queue.run(cleanup.fd, &read, 1, dual, pacer, [](int) { return false; }, publish);
+        check(published == 1 && pacer.paced_ops() == 1, "cancelled re-use never publishes stale bytes");
+        ++read.bytes;
+        queue.run(cleanup.fd, &read, 1, dual, pacer, wanted, publish);
+        check(published == 1, "a short data read invalidates the entire extent");
+        Queue::Read separated[8];
+        for (int i = 0; i < 8; ++i)
+            separated[i] = {slab + i * (kBlobBytes + 4096), make_req(2 * i).off, kBlobBytes};
+        int hits = 0;
+        const auto single = basalt::prefill::resolve_decode_io_budget(0, true);
+        pacer.configure(single.to_io_budget());
+        const int depth = queue.run(cleanup.fd, separated, 8, single, pacer, wanted,
+            [&](int i, const uint8_t* data, bool) { if (verify_blob(2 * i, data)) ++hits; });
+        check(depth == 8 && hits == 8, "eight disjoint requests complete into their own aligned slots");
+        hits = 0;
+        pacer.configure(dual.to_io_budget());
+        ++separated[2].dst;
+        const int accepted = queue.run(cleanup.fd, separated, 4, dual, pacer, wanted,
+            [&](int i, const uint8_t* data, bool) { if (i < 2 && verify_blob(2 * i, data)) ++hits; });
+        check(accepted == 2 && hits == 2, "partial submission drains the prefix without publishing rejected spans");
+        File::free_aligned(slab);
+    }
+
     DecodeSsdStager stager;
     check(!stager.configured(), "DecodeSsdStager E2E: allocates 0 bytes before first SSD miss");
 
@@ -367,6 +412,38 @@ void test_decode_ssd_stager_end_to_end() {
     stager.prepare_layer(10, needed_l6, 3, prep_miss);
     check(prep_miss.n_ready == 0 && prep_miss.n_pending == 0 && !stager.has_active_prefetch(),
           "DecodeSsdStager E2E: mismatched layer cancels stale prefetch cleanly");
+    stager.remember_hot(6, {14, 15});
+    const int32_t all[] = {0, 2, 6, 13, 14, 15};
+    for (int threads : {4, 1, 4}) {
+        cfg.max_io_threads = threads;
+        check(stager.configure(kBlobBytes, cfg), "worker depth can change between predictions");
+        const auto start = stager.prefetch_spans_read();
+        stager.arm_next_layer(pred);
+        stager.start_wave(0, w0_req, 4, true);
+        bool exact = stager.wait_wave(0, w0_out, w0_ptrs) == 4;
+        for (int i = 0; i < 4; ++i) exact &= verify_blob(w0_out[i].expert, w0_ptrs[i]);
+        check(exact, "demand finishes with the next router armed");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (stager.prefetch_spans_read() < start + 2 && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        stager.prepare_layer(6, all, 6, prep6);
+        stager.wait_prefetch_done(prep6, pend6);
+        check(prep6.n_ready == 2 && !prep6.n_pending && prep6.ready[0].expert == 6 && prep6.ready[1].expert == 13,
+              "final wave predicts only cold non-GPU experts");
+        check(stager.detach_hits(), "rotate the prediction slab before reuse");
+        stager.start_prefetch(7, pre_reqs, 4, kBlobBytes, cfg);
+        stager.prepare_layer(7, needed_l5, 3, prep);
+        stager.wait_prefetch_done(prep, pend_ptrs);
+        check(prep6.n_ready == 2 && verify_blob(6, prep6.ready[0].ptr) && verify_blob(13, prep6.ready[1].ptr),
+              "the next prediction preserves hits under CPU matmul");
+    }
+    for (int i = 0; i < 32; ++i) {
+        stager.arm_next_layer(pred);
+        stager.start_wave(0, w0_req, 4, true);
+        stager.cancel_prefetch();
+        check(stager.wait_wave(0, w0_out, w0_ptrs) == 4 && verify_blob(w0_out[0].expert, w0_ptrs[0]) &&
+              !stager.has_active_prefetch(), "prediction cancellation drains the wave without dropping demand");
+    }
 }
 
 void test_select_warm_candidates() {
@@ -394,6 +471,12 @@ void test_select_warm_candidates() {
     const int n = select_warm_candidates(logits.data(), T, NE, K, res0, res1, out, 6);
     check(n == 4 && out[0] == 3 && out[1] == 5 && out[2] == 9 && out[3] == 7,
           "select_warm_candidates: filters CUDA0/peer GPU experts and ranks SSD misses deterministically");
+
+    float wide[3 * 24] = {};
+    for (int i = 0; i < 24; ++i) wide[(i / 8) * 24 + i] = 10.0f;
+    int ranked[24];
+    check(select_warm_candidates(wide, 3, 24, 8, nullptr, nullptr, ranked, 24) == 24 && ranked[23] == 23,
+          "later tokens still supply SSD candidates when the first sixteen are hot or in RAM");
 }
 
 void test_wave4_kernel_bit_exact_references() {

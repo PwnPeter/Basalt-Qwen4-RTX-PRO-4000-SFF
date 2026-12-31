@@ -8,10 +8,13 @@ the zero-tax unified `--drafter auto` Arbiter v4 (plain DFlash-2 / MTP standby
 ring, async GPU event sync, productive block locks, 2x75K recovery), 100% VRAM
 expert residency & elastic-KV budgeting, 0-ULP SM 12.0a fused kernels
 (`kHcFp8CombineColumns=8`, `native_router_pair_plan_2048` T=1..16, W8A8 head
-Q8 bypass, PDL-chained decode/verify), bus-friendly MXFP8 direct NVMe/SSD
-offload (`IoBudgetPacer`, `HotExpertStickiness`, hybrid `SwapStage`, 2-stage
-lookahead), dual-GPU AMD + NVIDIA coexistence tuning, benchmarks, visual
-assets, and documentation in this repository — are Copyright (c) 2026 PwnPeter.
+Q8 bypass, PDL-chained decode/verify, 48 MiB L2-aware GDN & INT8 prefill,
+fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention), inline
+`io_uring` GETEVENTS direct PLE streaming, lazy-load VRAM headroom (+400 MiB)
+for MXFP8 SSD offload (`IoBudgetPacer`, `HotExpertStickiness`, hybrid
+`SwapStage`, 2-stage lookahead), dual-GPU AMD + NVIDIA coexistence tuning,
+benchmarks, visual assets, and documentation in this repository — are
+Copyright (c) 2026 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting both PwnPeter and upstream Jesús Gulfo /

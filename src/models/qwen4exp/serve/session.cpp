@@ -862,6 +862,8 @@ void Session::end_prompt() {
                                e_.g.n_expert, e_.peer, e_.file_tier_flags_);
         e_.sticky_experts_.observe_prompt(hist, hist_tokens, e_.host_res, !e_.file_tier_flags_.empty());
     }
+    if (e_.o.batch > 1 && !e_.finish_loan_return(true, err))
+        basalt::log::warn("basalt serve", "the prompt's expert loan: %s", err.c_str());
 }
 
 Result Session::round_begin(int running) {

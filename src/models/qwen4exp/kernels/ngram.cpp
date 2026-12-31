@@ -691,7 +691,7 @@ GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 // row once, in first-use order. The expanded result is the source for any later occurrences.
 // The index is private to this gather, independent of the decode ring and shared row cache.
 struct PromptRows {
-    std::vector<uint32_t> unique, first;
+    std::vector<uint32_t> unique, uniq_first, first;
     const uint32_t* ids;
     size_t count;
 
@@ -700,6 +700,7 @@ struct PromptRows {
         const size_t cap = std::bit_ceil(2 * n);
         std::vector<uint32_t> index(cap, UINT32_MAX);
         unique.reserve(n);
+        uniq_first.reserve(n);
         first.resize(n);
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t hash = rows[i] * 2654435761u;
@@ -708,6 +709,7 @@ struct PromptRows {
             if (index[j] == UINT32_MAX) {
                 index[j] = i;
                 unique.push_back(rows[i]);
+                uniq_first.push_back(i);
             }
             first[i] = index[j];
         }
@@ -726,17 +728,50 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
         const PromptRows plan(rows, n);
-        std::vector<uint8_t> raw(plan.count * impl_->rb);
-        const auto ticket = impl_->reader.issue(plan.ids, plan.count, raw.data());
+        std::unique_ptr<uint8_t[]> raw(new uint8_t[plan.count * impl_->rb]);
+        const auto ticket = impl_->reader.issue(plan.ids, plan.count, raw.get());
         if (!impl_->reader.collect(ticket, err, spin)) return false;
         if (plan.count == n) {
-            for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
-        } else {
-            for (size_t i = 0, src = 0; i < n; ++i) {
-                float* dst = out + i * impl_->hd;
-                if (plan.first[i] == i) impl_->decode(rows[i], raw.data() + src++ * impl_->rb, dst);
-                else std::memcpy(dst, out + size_t(plan.first[i]) * impl_->hd, (size_t) impl_->hd * sizeof(float));
+            if (n >= 1024) {
+                struct Ctx { const Impl* im; const uint32_t* rows; const uint8_t* raw; float* out; size_t n; } ctx{
+                    impl_, rows, raw.get(), out, n};
+                constexpr size_t kChunk = 128;
+                gather_pool().run([](const void* p, size_t c) {
+                    const Ctx& x = *static_cast<const Ctx*>(p);
+                    const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+                    for (size_t i = c * kChunk; i < i1; ++i)
+                        x.im->decode(x.rows[i], x.raw + i * x.im->rb, x.out + i * x.im->hd);
+                }, &ctx, (n + kChunk - 1) / kChunk);
+            } else {
+                for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.get() + i * impl_->rb, out + i * impl_->hd);
             }
+        } else {
+            if (plan.count >= 512) {
+                struct DecCtx {
+                    const Impl* im; const uint32_t* ids; const uint32_t* ufirst; const uint8_t* raw; float* out; size_t count;
+                } dctx{impl_, plan.ids, plan.uniq_first.data(), raw.get(), out, plan.count};
+                constexpr size_t kChunk = 128;
+                gather_pool().run([](const void* p, size_t c) {
+                    const DecCtx& x = *static_cast<const DecCtx*>(p);
+                    const size_t u1 = std::min(x.count, (c + 1) * kChunk);
+                    for (size_t u = c * kChunk; u < u1; ++u)
+                        x.im->decode(x.ids[u], x.raw + u * x.im->rb, x.out + size_t(x.ufirst[u]) * x.im->hd);
+                }, &dctx, (plan.count + kChunk - 1) / kChunk);
+            } else {
+                for (size_t u = 0; u < plan.count; ++u)
+                    impl_->decode(plan.ids[u], raw.get() + u * impl_->rb, out + size_t(plan.uniq_first[u]) * impl_->hd);
+            }
+            struct CopyCtx { const uint32_t* first; float* out; size_t n; int64_t hd; } cctx{
+                plan.first.data(), out, n, impl_->hd};
+            constexpr size_t kCopyChunk = 256;
+            gather_pool().run([](const void* p, size_t c) {
+                const CopyCtx& x = *static_cast<const CopyCtx*>(p);
+                const size_t i1 = std::min(x.n, (c + 1) * kCopyChunk);
+                for (size_t i = c * kCopyChunk; i < i1; ++i) {
+                    if (x.first[i] != i)
+                        std::memcpy(x.out + i * x.hd, x.out + size_t(x.first[i]) * x.hd, (size_t) x.hd * sizeof(float));
+                }
+            }, &cctx, (n + kCopyChunk - 1) / kCopyChunk);
         }
         impl_->bytes_read += (uint64_t) plan.count * impl_->rb;
         return true;
@@ -770,9 +805,10 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
 
 bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
     if (impl_->mode != PleIo::Direct) return true;
-    const PromptRows plan(rows, n_tokens * (size_t) PLE_N_HEADS);
-    std::vector<uint8_t> raw(plan.count * impl_->rb);
-    return impl_->reader.collect(impl_->reader.issue(plan.ids, plan.count, raw.data()), err);
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const PromptRows plan(rows, n);
+    std::unique_ptr<uint8_t[]> raw(new uint8_t[plan.count * impl_->rb]);
+    return impl_->reader.collect(impl_->reader.issue(plan.ids, plan.count, raw.get()), err);
 }
 
 uint64_t PleTable::cache_rows() const {

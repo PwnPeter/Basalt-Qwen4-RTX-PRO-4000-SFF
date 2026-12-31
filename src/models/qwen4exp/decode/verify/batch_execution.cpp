@@ -305,8 +305,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     (void) cudaStreamQuery(cs_);
     std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
     if (df_taps_event() == nullptr) on_taps = nullptr;
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
     const int64_t tap_fire_k = steps > 0 ? std::clamp<int64_t>(df_taps_fire_layer(R) - lb_, 0, steps - 1) : 0;
     if (ar_on()) {
@@ -336,14 +335,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        while (seq.load(std::memory_order_acquire) < want) {
             basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
                     const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -388,14 +387,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) < want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
         // Mirror solo execution.cpp: collect prefetched batch PLE rows at Layer 0 after publishing Layer 0's expert
@@ -413,7 +412,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
+        raise_flag(h_flag_, want);
         if (on_taps && k >= tap_fire_k) {
             on_taps();
             on_taps = nullptr;

@@ -77,14 +77,14 @@ bool Prefill::Run::execute() {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;
     }
-    if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
-    // Launch Chunk-0 PLE gather immediately so SSD n-gram reads overlap with mmq::iota, cuBLAS warm-up,
-    // step-table fill, embedding gather, gr_broadcast, and Layer 0 before ple_land() joins at Layer 1.
-    if (ple_on && n > 0 && !ple_next.valid()) {
+    // Start chunk 0's PLE gather before prompt setup and cuBLAS warmup so direct SSD reads overlap with both
+    // chunk 0's host preparation and layer 0.
+    if (ple_on && n > 0 && !ple_next.valid() && !(owner.should_stop && owner.should_stop())) {
         ple_next = std::async(std::launch::async, [this] {
             return ple_gather(0, ple_buf, ple_next_err);
         });
     }
+    if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);

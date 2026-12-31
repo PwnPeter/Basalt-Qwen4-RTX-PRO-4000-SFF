@@ -370,7 +370,11 @@ public:
     void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
     /// A window's graph records this once its final tap is written (a one-card chain of one stage), else null: the
     /// block drafter's commit of the window's rows may start there, beside the tail layers and head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !df_layers_.empty() ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const {
+        return lb_ == 0 && next_ == nullptr && !df_layers_.empty() &&
+                       (!tail_on() || (peer_ == nullptr && xpeers_.empty() && tp_sync_ == nullptr))
+                   ? df_taps_ev_ : nullptr;
+    }
     bool tail_active() const { return tail_on(); }
     /// `f` runs on the calling thread of the next `run` / `run_slot_segs_one` once the graph has reached the layer
     /// that records `df_taps_event` (after `ar_handoff` on zero-doorbell graphs, or after ring `tap_fire_k` on

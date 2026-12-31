@@ -27,7 +27,7 @@ using namespace detail;
 // experts (overlapped with layer L's attention), and starts non-blocking O_DIRECT reads for layer L + 1 in
 // `m.ahead_stager`. NVFP4 full-RAM residency has zero file-backed experts and pays zero extra host allocation.
 bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
-    if (ahead_n <= 0 || L >= c_le || m.guess_layer != L) return true;
+    if (ahead_n <= 0 || L >= c_le || m.guess_layer != L || skip_last_layer_tail(L)) return true;
     // a layer whose K/V streams from the host uploads it on the compute stream: no copies ahead of it
     if (core::is_qsa_layer(g, L)) {
         int64_t qi = 0;

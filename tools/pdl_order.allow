@@ -63,7 +63,7 @@ basalt::kernels::hc_fused_kernel p+24,p+48,p+64,p+352,p+360,p+384,p+416,sym
 
 # the int8-row gemv's weight rows (the first batch of steps, m.w[k] for the block's matrix) and the q8 planes chain's
 # codes base, row scales and segment words (weights; the activations x are read after the wait)
-basalt::kernels::native_i8row_gemv_kernel ?
+basalt::kernels::native_i8row_gemv_kernel p+40,p+84,p+88,?                           # m.s[k] read-only weight row scales selected by m.end[0..1] (const __grid_constant__ I8Mats)
 basalt::kernels::native_q8p_chain_gemv_kernel p+0,p+16,p+24,p+28,p+44,p+56,p+112
 # combine_stream_down stages constant down and injection weights before wait_for_dependencies; producer activations and
 # outputs are accessed after the wait (present on the PR branch's FP8 mix path)

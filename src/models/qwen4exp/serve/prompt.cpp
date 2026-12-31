@@ -90,6 +90,9 @@ int Engine::init_prompt() {
     borrow = nullptr;
     borrow_bytes = 0;
     lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
+    refresh_file_tier_flags(host_res);   // the layouts below follow it
+    drive_fed_ = stages.empty() && !tp.active && !peer.valid() && drive_fed(host_res, file_tier_flags_);
+    basalt::prefill::Prefill::set_drive_fed(drive_fed_);
 
     // a layer split reads long prompts faster in smaller chunks: each chunk borrows fewer expert-cache slots.
     // cap = 16896 tokens (66 x 256): a 16K prompt plus the chat template stays in one chunk

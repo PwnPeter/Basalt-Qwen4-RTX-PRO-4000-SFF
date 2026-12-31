@@ -483,20 +483,20 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 // run the same token count and take the same barriers. Read gate weights directly
 // to leave the two heads' state within one block's static shared-memory budget.
 template<int MAXT, int NJ, bool TREE>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecResultSmem<rec_rows(MAXT)> sm[2];
     cg::cluster_group cl = cg::this_cluster();
     const int slot = threadIdx.x / S;
     rec_block<MAXT, NJ, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
 }
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
 template<int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const __grid_constant__ DecRecArgs a, int T) {
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
@@ -505,7 +505,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
 #endif  // !DM_REC_NO_CLUSTERS
 
 template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+__global__ void __launch_bounds__(S) rec_split_kernel(const __grid_constant__ DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
@@ -539,7 +539,7 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
 // segment's rows and state
 #if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
+__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const __grid_constant__ DecRecArgs a0, const SegRow* rows,
                                                                               size_t state_off, const SegDst* dst,
                                                                               size_t off_c, size_t off_hv) {
     const SegRow r = rows[blockIdx.y];
@@ -552,7 +552,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
 #include "gdn_segmented.cuh"
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
 template<int NJ, bool Add>
-__global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
+__global__ void __launch_bounds__(128) gates_kernel(const __grid_constant__ DecRecArgs a, int n_tok, float* gates) {
     __shared__ uint4 wab[2][32 * NJ];
     const int gh = blockIdx.x, lane = threadIdx.x % 32, t = blockIdx.y * 4 + threadIdx.x / 32;
     for (int i = threadIdx.x; i < 2 * 32 * NJ; i += 128) {

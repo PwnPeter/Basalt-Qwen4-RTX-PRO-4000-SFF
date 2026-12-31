@@ -32,6 +32,13 @@ inline constexpr size_t kLoanReturnBatch = 64;
 size_t loan_return_batch_end(size_t first, size_t count);
 void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32_t>& hist,
                        const std::vector<int32_t>& profile);
+/// Lets a prompt's loan come back to the experts the prompt routed to. A lent expert only the SSD holds (`on_file`) is
+/// read back either way, so its slot goes to a more-routed one the SSD holds. A former resident wins ties and keeps its
+/// slot. Leaves the entries in file order; returns how many changed.
+size_t aim_loan_return(std::vector<LentEntry>& lent, const std::vector<uint32_t>& hist, const std::vector<int32_t>& profile,
+                       const std::vector<int32_t>& residency, const std::vector<uint8_t>& on_file);
+/// Whether a prompt streams most of the experts outside VRAM from the drive (`on_file`: a flag an expert; empty: none).
+bool drive_fed(const std::vector<int32_t>& residency, const std::vector<uint8_t>& on_file);
 /// Apply only the prefix that has landed since the caller's last successful publication.
 void publish_loan_return(const std::vector<LentEntry>& entries, size_t published, size_t landed,
                          std::vector<int32_t>& residency);

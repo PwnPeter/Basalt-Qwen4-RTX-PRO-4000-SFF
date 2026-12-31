@@ -21,10 +21,11 @@ __device__ __forceinline__ void copy_misses(const KvStreamMap& m, const Runs& r,
         const long long b = m.miss_block[k], sl = m.miss_slot[k];
 #pragma unroll
         for (int a = 0; a < 4; ++a) {
-            if (a >= r.n) break;
-            const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
-            uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
-            for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            if (a < r.n) {
+                const uint4* src = reinterpret_cast<const uint4*>(r.src[a] + b * r.len[a]);
+                uint4* dst = reinterpret_cast<uint4*>(r.dst[a] + sl * r.len[a]);
+                for (int i = threadIdx.x; i < r.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+            }
         }
     }
 }
@@ -38,7 +39,8 @@ __global__ void copy_kernel(KvStreamMap m, const __grid_constant__ Runs r) {
 // Grid (chunks, segments): block (c, j) walks chunk c of segment j's rows, which resolve into its slot's map. A segment
 // without a slot or rows, or a resident slot (null map), does nothing. The segments name distinct slots, so no two
 // segments touch one map.
-__global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
+__global__ void __launch_bounds__(RT) resolve_seg_kernel(const __grid_constant__ QsaSegTable t,
+                                                         const int32_t* __restrict__ ids,
                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
     pdl_launch_dependents();
     pdl_wait();
@@ -51,7 +53,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
 }
 
 // Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
-__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
+__global__ void copy_seg_kernel(const __grid_constant__ QsaSegTable t, const __grid_constant__ QsaShapes s) {
     pdl_launch_dependents();
     pdl_wait();
     const QsaSeg sg = t.segs[blockIdx.y];
@@ -312,36 +314,37 @@ __device__ __forceinline__ void copy_selected_history_stage(const Runs& planes, 
     }
 #pragma unroll
     for (int plane = 0; plane < 4; ++plane) {
-        if (plane >= planes.n) break;
-        const int bytes = planes.len[plane];
-        const uint8_t* src = (from_res ? res.src[plane] : planes.src[plane]) + src_idx * (size_t) bytes;
-        uint8_t* dst = planes.dst[plane] + (size_t) page * (size_t) bytes;
-        if (is_partial) {
-            // The final old page can share cells with the just-appended chunk. Each KV head has its own cell axis.
-            const int cell_bytes = bytes / (kv_heads * cells_per_page);
-            for (int i = lane; i < bytes / 4; i += 32)
-                if (((i * 4) / cell_bytes) % cells_per_page < partial)
-                    reinterpret_cast<uint32_t*>(dst)[i] =
-                        from_res ? reinterpret_cast<const uint32_t*>(src)[i]
-                                 : __ldcv(reinterpret_cast<const uint32_t*>(src) + i);
-        } else {
-            const uint4* s4 = reinterpret_cast<const uint4*>(src);
-            uint4* d4 = reinterpret_cast<uint4*>(dst);
-            const int n4 = bytes >> 4;
-            const int n4_vec = n4 & ~127;
-            int i = lane;
-            for (; i < n4_vec; i += 128) {
-                uint4 v0, v1, v2, v3;
-                if (from_res) {
-                    v0 = s4[i]; v1 = s4[i + 32]; v2 = s4[i + 64]; v3 = s4[i + 96];
-                } else {
-                    v0 = __ldcv(s4 + i); v1 = __ldcv(s4 + i + 32);
-                    v2 = __ldcv(s4 + i + 64); v3 = __ldcv(s4 + i + 96);
+        if (plane < planes.n) {
+            const int bytes = planes.len[plane];
+            const uint8_t* src = (from_res ? res.src[plane] : planes.src[plane]) + src_idx * (size_t) bytes;
+            uint8_t* dst = planes.dst[plane] + (size_t) page * (size_t) bytes;
+            if (is_partial) {
+                // The final old page can share cells with the just-appended chunk. Each KV head has its own cell axis.
+                const int cell_bytes = bytes / (kv_heads * cells_per_page);
+                for (int i = lane; i < bytes / 4; i += 32)
+                    if (((i * 4) / cell_bytes) % cells_per_page < partial)
+                        reinterpret_cast<uint32_t*>(dst)[i] =
+                            from_res ? reinterpret_cast<const uint32_t*>(src)[i]
+                                     : __ldcv(reinterpret_cast<const uint32_t*>(src) + i);
+            } else {
+                const uint4* s4 = reinterpret_cast<const uint4*>(src);
+                uint4* d4 = reinterpret_cast<uint4*>(dst);
+                const int n4 = bytes >> 4;
+                const int n4_vec = n4 & ~127;
+                int i = lane;
+                for (; i < n4_vec; i += 128) {
+                    uint4 v0, v1, v2, v3;
+                    if (from_res) {
+                        v0 = s4[i]; v1 = s4[i + 32]; v2 = s4[i + 64]; v3 = s4[i + 96];
+                    } else {
+                        v0 = __ldcv(s4 + i); v1 = __ldcv(s4 + i + 32);
+                        v2 = __ldcv(s4 + i + 64); v3 = __ldcv(s4 + i + 96);
+                    }
+                    d4[i] = v0; d4[i + 32] = v1; d4[i + 64] = v2; d4[i + 96] = v3;
                 }
-                d4[i] = v0; d4[i + 32] = v1; d4[i + 64] = v2; d4[i + 96] = v3;
+                for (; i < n4; i += 32)
+                    d4[i] = from_res ? s4[i] : __ldcv(s4 + i);
             }
-            for (; i < n4; i += 32)
-                d4[i] = from_res ? s4[i] : __ldcv(s4 + i);
         }
     }
 }

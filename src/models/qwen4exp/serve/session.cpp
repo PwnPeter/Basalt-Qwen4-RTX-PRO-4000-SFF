@@ -869,7 +869,7 @@ void Session::end_prompt() {
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (!hist.empty() && e_.slots_running_ <= 1) {
-        e_.refresh_file_tier_flags();
+        e_.refresh_file_tier_flags(e_.host_res);
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer, e_.file_tier_flags_);
         e_.sticky_experts_.observe_prompt(hist, hist_tokens, e_.host_res, !e_.file_tier_flags_.empty());

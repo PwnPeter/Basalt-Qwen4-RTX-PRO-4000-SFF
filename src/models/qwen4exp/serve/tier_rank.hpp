@@ -31,13 +31,21 @@ struct SwapRankInput {
     bool is_file(size_t i) const { return !on_file.empty() && on_file[i] != 0; }
     bool is_ssd(size_t i) const { return is_file(i); }
     float victim_usage(size_t i) const {
-        return usage[i] + (i < sticky_bonus.size() ? sticky_bonus[i] : 0.0f);
+        // Eviction without a RAM or peer copy makes the next miss an SSD read too.
+        return miss_usage(i) + (i < sticky_bonus.size() ? sticky_bonus[i] : 0.0f);
     }
     float miss_usage(size_t i) const {
         const float u = usage[i];
         return (!on_peer(i) && is_file(i)) ? u * kFileMissWeight : u;
     }
 };
+
+/// The experts RAM holds beside an SSD tier, as `protected_experts`. With no free RAM place for a victim they cannot move,
+/// and the ones ranked would only use up the round's swaps.
+inline void hold_ram_experts(std::span<const int32_t> res, std::span<const uint8_t> on_file, std::vector<uint8_t>& held) {
+    held.resize(res.size());
+    for (size_t i = 0; i < res.size(); ++i) held[i] = res[i] < 0 && !on_file[i];
+}
 
 // A copy of the tables a ranking read: the ranking holds for as long as they still match it bit for bit.
 class SwapRankSnapshot {

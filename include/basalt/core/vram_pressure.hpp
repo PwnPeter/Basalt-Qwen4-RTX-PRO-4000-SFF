@@ -47,6 +47,7 @@ public:
 
     // Return a target in slots. The caller snaps it to complete segments and reports the actual change below.
     int64_t evaluate(Time now, const Snapshot& s) {
+        restoring_.reset();
         const int64_t live = s.live_slots;
         if (s.total_bytes <= 0 || s.free_bytes < 0 || s.free_bytes > s.total_bytes || s.external_bytes < 0 ||
             s.external_bytes > s.total_bytes || s.slot_bytes <= 0 || live < 0 || live > s.baseline_slots ||

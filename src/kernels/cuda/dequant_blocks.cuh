@@ -101,18 +101,23 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const uint8_t* q = b + 32 + n * 32;
         const uint8_t* sc = b + 96;
         const float d_all = h2f(b + 108);
-        uint32_t aux[4];
-        memcpy(aux, sc, 12);
-        const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu, tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const uint32_t u0 = (uint32_t) sc[0] | ((uint32_t) sc[1] << 8) | ((uint32_t) sc[2] << 16) | ((uint32_t) sc[3] << 24);
+        const uint32_t u1 = (uint32_t) sc[4] | ((uint32_t) sc[5] << 8) | ((uint32_t) sc[6] << 16) | ((uint32_t) sc[7] << 24);
+        const uint32_t tmp = (uint32_t) sc[8] | ((uint32_t) sc[9] << 8) | ((uint32_t) sc[10] << 16) | ((uint32_t) sc[11] << 24);
+        const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+        const uint32_t a0 = (u0 & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        const uint32_t a1 = (u1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const uint32_t a2 = ((u0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        const uint32_t a3 = ((u1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        const uint32_t aw = (n == 0) ? ((jj < 2) ? a0 : a1) : ((jj < 2) ? a2 : a3);
+        const int s0 = (jj & 1) * 2;
+        const float dl0 = d_all * (float) (packed_s8(aw, s0) - 32);
+        const float dl1 = d_all * (float) (packed_s8(aw, s0 + 1) - 32);
         const int shift = 2 * jj;
         const uint8_t m = (uint8_t) (1u << (n * 4 + jj));
+#pragma unroll
         for (int t = 0; t < 32; ++t) {
-            const int is = n * 8 + jj * 2 + (t >= 16 ? 1 : 0);
-            const float dl = d_all * (float) (packed_s8(aux[is >> 2], is & 3) - 32);
+            const float dl = (t < 16) ? dl0 : dl1;
             put(out, t, dl * (float) ((int) ((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4)));
         }
     } else if constexpr (TYPE == 12) {                             // Q4_K: d dmin scales[12] qs[128]
@@ -145,14 +150,16 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const uint8_t* qh = b + 128 + 32 * n;
         const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + 8 * n;
         const float d = h2f(b + 208);
+        const float dl0 = d * (float) sc[2 * qu];
+        const float dl1 = d * (float) sc[1 + 2 * qu];
+#pragma unroll
         for (int l = 0; l < 32; ++l) {
-            const int is = l / 16;
             int q;
             if (qu == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
             else if (qu == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
             else if (qu == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
-            put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
+            put(out, l, ((l < 16) ? dl0 : dl1) * (float) (q - 32));
         }
     } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;

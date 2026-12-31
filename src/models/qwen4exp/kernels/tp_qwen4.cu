@@ -70,40 +70,41 @@ tp_dflash2_merge_lp_kernel(float* __restrict__ lp, const float* __restrict__ r1_
         ok = spin_wait_sig(head_sig, ep, abort_flag, timeout_flag);
     }
     if (__syncthreads_or(!ok)) return;
+    __shared__ uint64_t s_a[256][16];
     for (int c = tid; c < columns; c += 256) {
         const int r = df2_row_of(c, block, per);
         float* a = lp + (size_t) r * stride + 2;
         const uint64_t* b = reinterpret_cast<const uint64_t*>(r1_lp + (size_t) r * stride + 2);
-        int32_t aid[16], bid[16], oid[16];
-        float asc[16], bsc[16], osc[16];
         for (int j = 0; j < top_k; ++j) {
-            aid[j] = __float_as_int(a[2 * j]);
-            asc[j] = a[2 * j + 1];
-            const uint64_t p = ld_cg_u64(b + j);
-            bid[j] = (int32_t) (uint32_t) p;
-            bsc[j] = __uint_as_float((uint32_t) (p >> 32));
+            const uint32_t id = (uint32_t) __float_as_int(a[2 * j]);
+            const uint32_t sc = __float_as_uint(a[2 * j + 1]);
+            s_a[tid][j] = (uint64_t) id | ((uint64_t) sc << 32);
         }
         int ia = 0, ib = 0;
+        uint64_t pa = top_k > 0 ? s_a[tid][0] : 0ull;
+        uint64_t pb = top_k > 0 ? ld_cg_u64(b) : 0ull;
         for (int j = 0; j < top_k; ++j) {
-            const bool va = ia < top_k && aid[ia] >= 0;
-            const bool vb = ib < top_k && bid[ib] >= 0;
-            bool take_a = true;
+            const int32_t aid = (int32_t) (uint32_t) pa;
+            const float asc = __uint_as_float((uint32_t) (pa >> 32));
+            const int32_t bid = (int32_t) (uint32_t) pb;
+            const float bsc = __uint_as_float((uint32_t) (pb >> 32));
+            const bool va = ia < top_k && aid >= 0;
+            const bool vb = ib < top_k && bid >= 0;
             if (!va && !vb) {
-                oid[j] = -1; osc[j] = 0.0f;
+                a[2 * j] = __int_as_float(-1);
+                a[2 * j + 1] = 0.0f;
                 continue;
-            } else if (!va) {
-                take_a = false;
-            } else if (!vb) {
-                take_a = true;
-            } else {
-                take_a = (asc[ia] > bsc[ib]) || (asc[ia] == bsc[ib] && aid[ia] < bid[ib]);
             }
-            if (take_a) { oid[j] = aid[ia]; osc[j] = asc[ia]; ++ia; }
-            else        { oid[j] = bid[ib]; osc[j] = bsc[ib]; ++ib; }
-        }
-        for (int j = 0; j < top_k; ++j) {
-            a[2 * j] = __int_as_float(oid[j]);
-            a[2 * j + 1] = osc[j];
+            const bool take_a = !vb || (va && ((asc > bsc) || (asc == bsc && aid < bid)));
+            if (take_a) {
+                a[2 * j] = __int_as_float(aid);
+                a[2 * j + 1] = asc;
+                if (++ia < top_k) pa = s_a[tid][ia];
+            } else {
+                a[2 * j] = __int_as_float(bid);
+                a[2 * j + 1] = bsc;
+                if (++ib < top_k) pb = ld_cg_u64(b + ib);
+            }
         }
     }
 }

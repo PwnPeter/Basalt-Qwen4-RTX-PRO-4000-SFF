@@ -91,28 +91,22 @@ inline IoBudgetConfig resolve_io_budget(uint64_t ram_reserve_bytes, bool any_fil
     return cfg;
 }
 
-/// Decode-path O_DIRECT I/O defaults: unlike prefill (which streams whole layers + PCIe H2D DMA on every expert),
-/// decode reads only CPU-missed experts directly into aligned CPU slabs via O_DIRECT (bypassing the OS page cache
-/// to eliminate page-reclaim storms on shared-memory hosts). At 4800 MB/s (< 1.9% of Strix Halo's 256 GB/s LPDDR5X),
-/// 4 parallel O_DIRECT threads sustain ~1,500 MXFP8 experts/s while preserving +0.5% dual-GPU coexistence headroom.
+/// Decode-path O_DIRECT I/O defaults. Decode reads single experts on their way into VRAM slots (adaptive promotions and
+/// pressure restores), not whole layers, so its rate may be higher than prefill's without crowding a shared-memory host.
 inline constexpr uint64_t kDecodeDualGpuSsdMbps = 4800;
 inline constexpr uint64_t kDecodeDualGpuBurstMiB = 16;
 inline constexpr int kDecodeDualGpuIoThreads = 4;
-inline constexpr int kDecodeDualGpuMaxPrefetch = 4;
 
 inline constexpr uint64_t kDecodeModerateSsdMbps = 6400;
 inline constexpr uint64_t kDecodeModerateBurstMiB = 24;
 inline constexpr int kDecodeModerateIoThreads = 6;
-inline constexpr int kDecodeModerateMaxPrefetch = 4;
 
 inline constexpr int kDecodeUncappedIoThreads = 8;
-inline constexpr int kDecodeUncappedMaxPrefetch = 6;
 
 struct DecodeIoBudgetConfig {
     uint64_t rate_bytes_per_sec = 0;   ///< 0 = unthrottled
     uint64_t burst_bytes = 0;          ///< token-bucket capacity (bytes)
     int max_io_threads = kDecodeUncappedIoThreads;
-    int max_prefetch = kDecodeUncappedMaxPrefetch;
 
     bool active() const { return rate_bytes_per_sec > 0; }
     bool operator==(const DecodeIoBudgetConfig&) const = default;
@@ -126,11 +120,11 @@ struct DecodeIoBudgetConfig {
 };
 
 /// Resolves the decode-path O_DIRECT I/O budget from `ram_reserve_bytes`, `any_file`, and optional `--exp` tuning
-/// overrides (`decode_ssd_io_mbps`, `decode_ssd_io_burst_mib`, `decode_ssd_io_threads`, `decode_ssd_prefetch`).
+/// overrides (`decode_ssd_io_mbps`, `decode_ssd_io_burst_mib`, `decode_ssd_io_threads`).
 /// When `any_file == false` (NVFP4 100% RAM/VRAM), ALWAYS returns an unthrottled no-op config.
 inline DecodeIoBudgetConfig resolve_decode_io_budget(uint64_t ram_reserve_bytes, bool any_file,
                                                      double flag_mbps = -1.0, double flag_burst_mib = -1.0,
-                                                     int flag_threads = -1, int flag_prefetch = -1) {
+                                                     int flag_threads = -1) {
     DecodeIoBudgetConfig cfg;
     if (!any_file) return cfg;
 
@@ -141,12 +135,10 @@ inline DecodeIoBudgetConfig resolve_decode_io_budget(uint64_t ram_reserve_bytes,
         cfg.rate_bytes_per_sec = kDecodeDualGpuSsdMbps * kMB;
         cfg.burst_bytes = kDecodeDualGpuBurstMiB * kMiB;
         cfg.max_io_threads = kDecodeDualGpuIoThreads;
-        cfg.max_prefetch = kDecodeDualGpuMaxPrefetch;
     } else if (ram_reserve_bytes > 0) {
         cfg.rate_bytes_per_sec = kDecodeModerateSsdMbps * kMB;
         cfg.burst_bytes = kDecodeModerateBurstMiB * kMiB;
         cfg.max_io_threads = kDecodeModerateIoThreads;
-        cfg.max_prefetch = kDecodeModerateMaxPrefetch;
     }
 
     if (flag_mbps == 0.0) {
@@ -162,9 +154,6 @@ inline DecodeIoBudgetConfig resolve_decode_io_budget(uint64_t ram_reserve_bytes,
     }
     if (flag_threads > 0) {
         cfg.max_io_threads = std::clamp(flag_threads, 1, kDecodeUncappedIoThreads);
-    }
-    if (flag_prefetch >= 0) {
-        cfg.max_prefetch = std::clamp(flag_prefetch, 0, kDecodeUncappedMaxPrefetch);
     }
     return cfg;
 }

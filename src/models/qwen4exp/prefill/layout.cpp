@@ -42,6 +42,7 @@ using namespace detail;
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
+bool g_drive_fed = false;
 double g_pinned_share = 1.0;
 bool g_adapted_experts = false;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
@@ -318,11 +319,12 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), FF)};
 }
-// The MXFP8 path's share of the buffers (Mx8Ptrs): bytes of Xq and Hq, floats of GU and H.
+// The MXFP8 path's share of the buffers (Mx8Ptrs): bytes of Xq and Hq, floats of GU and H (its FP32 rows only an adapter
+// on routed experts reads).
 MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
     const size_t hq = al256(mxfp8::act_bytes((int64_t) (T * K), FF)) + al256(mxfp8::kTableMax * sizeof(unsigned long long)) +
                       al256((mxfp8::kTableMax + 1) * sizeof(int32_t));
-    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
+    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, g_adapted_experts ? T * K * FF : 0,
             al256(mxfp8::act_bytes((int64_t) T, N)), hq};
 }
 Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
@@ -337,12 +339,12 @@ Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
     return p;
 }
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
-    MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
-    if (mmq_plan().mx8_any) {
-        const MoeBufs x = mx8_bufs(T, n_expert);
-        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
-    }
-    return b;
+    const MmqPlan& mp = mmq_plan();
+    if (!mp.mx8_any) return moe_bufs_mmq(T, n_expert, fused, fp4_fused);
+    const MoeBufs x = mx8_bufs(T, n_expert);
+    if (!mp.any && !mp.fallback) return x;   // every layer is MXFP8, at every chunk size
+    const MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
+    return {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
 }
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     Fp4Ptrs p;
@@ -528,7 +530,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     // Only the FP16 fallback dequantizes whole expert matrices.
-    if (m.tp_sync == nullptr || mmq_plan().fallback) {
+    if (mmq_plan().fallback) {
         for (int i = 0; i < DQ; ++i) {
             m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
             m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
@@ -607,6 +609,7 @@ void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
+void Prefill::set_drive_fed(bool on) { g_drive_fed = on; }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
@@ -643,7 +646,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    if (!tp || mmq_plan().fallback)
+    if (mmq_plan().fallback)
         for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();

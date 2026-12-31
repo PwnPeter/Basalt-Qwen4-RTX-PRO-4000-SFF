@@ -2,7 +2,6 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
-#include "decode_ssd_stager.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/adapter/bank.hpp"
@@ -403,10 +402,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     };
     // Buffered mmap demand reads preserve the ~200 MiB hot decode working set in RAM and avoid NVMe thermal
     // throttling; DecodeSsdStager stays active for O_DIRECT VRAM promotions (tiers.cpp) and pressure regrow (kv.cpp).
-    if (d.ssd_stager != nullptr && d.ssd_stager->has_active_prefetch()) {
-        if (d.pool != nullptr) d.pool->idle_stop();
-        d.ssd_stager->cancel_prefetch();
-    }
     run_batch(d.jobs_multi.data(), njobs);
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;

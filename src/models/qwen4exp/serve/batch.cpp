@@ -107,36 +107,42 @@ bool Engine::round_begin(int running, std::string& e) {
             ba_join();
             Host::mark(Host::kAdaptJoin);
         }
-        {
-            if (xq_stage != 0) {
-                const int was = xq_stage;
-                ok = xq_advance(true);
-                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
-                // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2) {
-                    if (std::function<void()> copies = ver.take_post_launch()) {
-                        if (basalt::core::diagnostics().decode_timing) {
-                            ba_thr.run([this, copies = std::move(copies)] {
-                                const auto start = Clock::now();
-                                copies();
-                                adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                              Clock::now() - start).count(), std::memory_order_relaxed);
-                            });
-                        } else {
-                            ba_thr.run(std::move(copies));
-                        }
-                        ba_job = true;
-                    }
+        const auto step = [&] {
+            const int was = xq_stage;
+            if (!xq_advance(true)) return false;
+            if (was != 1 || xq_stage != 2) return true;
+            // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+            // for them while the worker runs them
+            if (std::function<void()> copies = ver.take_post_launch()) {
+                if (basalt::core::diagnostics().decode_timing) {
+                    ba_thr.run([this, copies = std::move(copies)] {
+                        const auto start = Clock::now();
+                        copies();
+                        adapt_worker_ns.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      Clock::now() - start).count(), std::memory_order_relaxed);
+                    });
+                } else {
+                    ba_thr.run(std::move(copies));
                 }
-                acted = true;
-            } else if (loan_return_allow_adapt(loan_return_.state.active()) && ba_win % o.adapt_every == 0) {
-                const int64_t np0 = xq_noplace;
-                ok = xq_round();
-                ba_swaps += (int64_t) xq.size();
-                ba_noplace += xq_noplace - np0;
-                ++ba_rounds;
-                acted = true;
+                ba_job = true;
             }
+            return true;
+        };
+        const bool in_flight = xq_stage != 0;
+        if (in_flight) {
+            ok = step();
+            acted = true;
+        }
+        // a direct round is planned as the one before it lands, and takes its first step at once
+        if (ok && xq_stage == 0 && (!in_flight || xq_direct_) && loan_return_allow_adapt(loan_return_.state.active()) &&
+            ba_win % o.adapt_every == 0) {
+            const int64_t np0 = xq_noplace;
+            ok = xq_round();
+            ba_swaps += (int64_t) xq.size();
+            ba_noplace += xq_noplace - np0;
+            ++ba_rounds;
+            acted = true;
+            if (ok && xq_stage == 1 && xq_direct_) ok = step();
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());

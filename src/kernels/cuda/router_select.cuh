@@ -217,7 +217,7 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
 template <bool kPrior, bool kSigmoid10 = false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                     ResidentTabs held, float prior) {
+                                     const __grid_constant__ ResidentTabs held, float prior) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ SelectScratch sh;

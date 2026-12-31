@@ -902,6 +902,195 @@ void test_plain_c2_noise() {
     check(c.choose(2, false) == DrafterKind::Mtp, "C2: a real MTP lead is found through the scatter");
 }
 
+void test_wave7_hybrid_arbiter() {
+    const DrafterCaps plain{true, false, true};
+    const auto far = ConcurrencyArbiter::kLongCtxConcurrent;
+    const auto round = [](SlotArbiter& a, int64_t pos, int kept, int drafts, double ms, bool reproducible = false) {
+        const DrafterKind k = a.choose(1, reproducible, nullptr, pos);
+        a.observe_round(k, kept, drafts, ms, reproducible, drafts + 1);
+        return k;
+    };
+
+    // 1. 100K C1 fast 4-round zero-probe exit on low-acc prose (offered=7, kept=3 -> round_acc=2/7=0.286 <= 0.48).
+    {
+        SlotArbiter a;
+        a.configure_caps(plain);
+        for (int r = 0; r < SlotArbiter::kFastProseDwell; ++r)
+            check(round(a, far, 3, 7, 22.0) == DrafterKind::Dflash2,
+                  "W7 100K C1: starts on DFlash-2 during initial 4-round fast window");
+        check(a.choose(1, false, nullptr, far) == DrafterKind::Mtp && a.switches == 1 && a.probes == 0,
+              "W7 100K C1: exits directly to MTP at round 4 via pooled long-ctx lead with 0 probes");
+    }
+
+    // 2. 100K C1 hysteresis band (thin_cut=4.5, return_cut=5): moderate-yield 4.0..4.4 exits cleanly to MTP and
+    //    NEVER ping-pongs back to slow long-ctx DFlash-2 while mtp_kept stays in [4.0, 4.9], yet returns at >= 5.0!
+    {
+        SlotArbiter a;
+        a.configure_caps(plain);
+        for (int r = 0; r < SlotArbiter::kMinDwell; ++r) (void) round(a, far, 4, 7, 24.0);
+        check(a.choose(1, false, nullptr, far) == DrafterKind::Mtp && a.probes == 0,
+              "W7 100K C1: moderate kept=4.0 (< 4.5 thin_cut) shifts cleanly to MTP without probing");
+        bool stayed_mtp = true;
+        for (int r = 0; r < 24; ++r) {
+            const int kept = (r % 2 == 0) ? 4 : 5;   // mean 4.5 < 5.0 return_cut
+            const DrafterKind k = a.choose(1, false, nullptr, far);
+            if (k != DrafterKind::Mtp) stayed_mtp = false;
+            a.observe_round(k, kept, 6, 22.0, false, 7);
+        }
+        check(stayed_mtp && a.switches == 1 && a.probes == 0,
+              "W7 100K C1: +0.5 tok hysteresis holds MTP across kept=4..5 without ping-ponging back to DFlash-2");
+        int back = 0;
+        while (back < SlotArbiter::kMinDwell && round(a, far, 6, 6, 24.0) == DrafterKind::Mtp) ++back;
+        check(back < SlotArbiter::kMinDwell && a.active == DrafterKind::Block && a.switches == 2 && a.probes == 0,
+              "W7 100K C1: sustained >= 5.0 kept/round returns cleanly to DFlash-2 with 0 probes");
+    }
+
+    // 3. Cross-request Prose -> Conversational (community-1): a prior Prose prompt biasing lead[0] > 0.02 MUST NOT
+    //    switch Conversational onto a slower MTP when MTP loses the live probe, AND steady kept=4 DFlash-2 runs with 0 probes.
+    {
+        SlotArbiter a;
+        a.configure_caps(plain);
+        a.lead[0].mean = 0.25;   // strongly biased toward MTP from prior short-ctx Prose requests!
+        // 3a. Conversational keeping 4 tokens/round out of 7 drafts (round_acc = 3/7 = 0.429): 0 probes!
+        for (int r = 0; r < 2 * SlotArbiter::kProbeEvery; ++r) {
+            const DrafterKind k = round(a, 0, 4, 7, 18.0);
+            if (k != DrafterKind::Block) { check(false, "W7 Conv kept=4 unexpectedly left Block"); break; }
+        }
+        check(a.active == DrafterKind::Block && a.probes == 0 && a.switches == 0,
+              "W7 Conv: steady kept=4 on 7-draft DFlash-2 skips MTP probes completely despite biased Prose lead[0]");
+
+        // 3b. Conversational keeping 3.5 tokens/round (3 and 4 alternating, DFlash-2 16ms > MTP 20ms):
+        //     MTP loses the probe -> MUST stay on Block despite biased lead[0]=0.25 AND must NOT pollute lead[0]!
+        a.reset();
+        const double lead_before = a.lead[0].mean;
+        for (int r = 0; r < 24; ++r) {
+            const int kept = (r % 2 == 0) ? 3 : 4;
+            const DrafterKind k = a.choose(1, false, nullptr, 0);
+            a.observe_round(k, kept, 7, k == DrafterKind::Mtp ? 20.0 : 16.0, false, 8);
+        }
+        check(a.active == DrafterKind::Block && a.switches == 0 && a.rollbacks >= 1 && a.lead[0].mean == lead_before,
+              "W7 Conv: slower MTP probe loser never overrides DFlash-2 despite biased lead[0] and leaves lead[0] unpolluted");
+    }
+
+    // 4. Short-ctx Prose -> Conversational/Code upshift recovery: once on MTP in prose, an upward shift in
+    //    acceptance + yield (>= 3.0 kept) triggers an early Block probe instead of waiting kProbeEvery=32 rounds.
+    {
+        SlotArbiter a;
+        a.configure_caps(plain);
+        a.lead[0].mean = 0.20;
+        for (int r = 0; r < SlotArbiter::kFastProseDwell; ++r) (void) round(a, 0, 2, 7, 16.0);
+        check(a.choose(1, false, nullptr, 0) == DrafterKind::Mtp && a.probes == 0,
+              "W7 Prose: learned lead[0] gives fast 4-round zero-probe exit on low-acc short-ctx prose");
+        for (int r = 0; r < SlotArbiter::kMinDwell; ++r) (void) round(a, 0, 2, 6, 13.0);
+        check(a.active == DrafterKind::Mtp && a.mtp_acc < 0.45, "W7 Prose: settled on MTP during low-acc prose");
+        // Regime shifts to Conversational (alternating kept=3/4 -> mean 3.5 in [3.0, 4.0), so yield-only return_cut=4
+        // does NOT fire; plain_upshift must trigger a Block probe and recover when Block is faster at 11ms vs MTP 18ms).
+        bool recovered = false;
+        for (int r = 0; r < 24; ++r) {
+            const int kept = (r % 2 == 0) ? 3 : 4;
+            const DrafterKind k = a.choose(1, false, nullptr, 0);
+            a.observe_round(k, kept, 4, k == DrafterKind::Block ? 11.0 : 18.0, false, 5);
+            if (a.active == DrafterKind::Block) { recovered = true; break; }
+        }
+        check(recovered && a.switches >= 2 && a.probes >= 1,
+              "W7 Prose->Conv: plain upshift triggers prompt Block probe (< kProbeEvery) and recovers at kept=3.5");
+    }
+
+    // 4b. --reproducible 100% clock-independence across the new Wave 7 100K fast-exit & hysteresis paths.
+    {
+        SlotArbiter fast, slow;
+        fast.configure_caps(plain);
+        slow.configure_caps(plain);
+        bool same = true;
+        for (int r = 0; r < 64; ++r) {
+            const int kept = (r < 24) ? 3 : ((r < 44) ? 4 : 6);
+            const int drafts = (r < 44) ? 7 : 6;
+            const DrafterKind kf = round(fast, far, kept, drafts, 5.0, true);
+            const DrafterKind ks = round(slow, far, kept, drafts, 500.0, true);
+            same = same && (kf == ks);
+        }
+        check(same && fast.probes == 0 && slow.probes == 0 && fast.active == DrafterKind::Block,
+              "W7 --reproducible: 100% clock-independent across fast-exit, hysteresis band, and high-yield return");
+    }
+
+    // 5. Never switch to a probe loser in ConcurrencyArbiter C2 even when pooled lead favors the alt!
+    {
+        ConcurrencyArbiter c;
+        c.configure(plain);
+        c.buckets[0].lead.mean = 0.30;   // strongly biased toward MTP
+        for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Block, 6, 20.0, false);   // 0.30 tok/ms
+        for (int i = 0; i < c.kProbeLen; ++i) c.observe(2, DrafterKind::Mtp, 6, 25.0, false);     // 0.24 tok/ms (LOSER!)
+        check(c.choose(2, false) == DrafterKind::Block,
+              "W7 C2: never switches to a slower MTP probe loser even with biased pooled lead");
+    }
+
+    // 6. Stale yield reset on move_to() & Gate 2 </think> prevents immediate cross-regime bounce-back.
+    {
+        SlotArbiter a;
+        a.configure_caps(plain);
+        ThinkTagConfig tags;
+        tags.open_id = 100;
+        tags.close_id = 101;
+        a.configure_think(tags);
+        a.mtp_kept = 6.0;   // simulate stale high yield from an earlier regime before moving to MTP
+        for (int r = 0; r < SlotArbiter::kFastProseDwell; ++r) (void) round(a, far, 2, 7, 20.0);
+        check(a.choose(1, false, nullptr, far) == DrafterKind::Mtp && a.active == DrafterKind::Mtp && a.mtp_kept == 0.0,
+              "W7 move_to(Mtp): resets stale mtp_kept to 0 so prior yield cannot trigger bounce-back");
+        a.observe_tokens(&tags.open_id, 1);
+        for (int r = 0; r < 4; ++r) (void) round(a, far, 6, 6, 20.0);
+        a.observe_tokens(&tags.close_id, 1);
+        check(a.active == DrafterKind::Block && a.block_kept == 0.0 && a.choose(1, false, nullptr, far) == DrafterKind::Dflash2,
+              "W7 Gate 2 </think>: resets stale block_kept to 0 so post-think DFlash-2 does not immediately bounce");
+    }
+
+    // 7. Full-width vs capped long-ctx windows + --reproducible isolation from prior lead[1] + 4-round mixed chat probe (Astra).
+    {
+        for (bool repro : {false, true}) {
+            SlotArbiter a;
+            a.configure_caps(plain);
+            if (repro) a.lead[1].mean = -0.5;   // previous timed request must not affect deterministic replay
+            for (int i = 0; i < a.kFastProseDwell; ++i) {
+                const auto used = a.choose(1, repro, nullptr, far);
+                check(used == DrafterKind::Dflash2, "W7 long-ctx full-width: samples 4 blocks before leaving");
+                a.observe_round(used, 3, 7, 23.0, repro, 8);
+            }
+            bool stable = true;
+            for (int i = 0; i < 4 * a.kProbeEvery; ++i) {
+                const auto used = a.choose(1, repro, nullptr, far);
+                stable &= used == DrafterKind::Mtp && !a.probing;
+                a.observe_round(used, 4, 4, 15.0, repro, 5, i == 0);
+            }
+            check(stable && a.switches == 1 && a.probes == 0,
+                  "W7 long-ctx: enters MTP directly at r4 and 4/4 kept never bounces back (live & --reproducible)");
+            check(a.choose(2, repro, nullptr, far) == DrafterKind::Dflash2,
+                  "W7 C2: long-context C2 still uses its own DFlash-2 rule");
+        }
+
+        SlotArbiter capped;
+        capped.configure_caps(plain);
+        for (int i = 0; i < capped.kFastProseDwell; ++i)
+            capped.observe_round(capped.choose(1, false, nullptr, far), 2, 2, 14.0, false, 3);
+        check(capped.choose(1, false, nullptr, far) == DrafterKind::Dflash2 && !capped.probing,
+              "W7 capped long-ctx: narrow 2-draft windows wait full kMinDwell without premature exit");
+
+        SlotArbiter chat;
+        chat.configure_caps(plain);
+        // Short-ctx Conversational at ~55% acc (3..4 kept / 5 drafts) must NOT prematurely probe MTP at round 4.
+        for (int i = 0; i < chat.kFastProseDwell; ++i)
+            chat.observe_round(chat.choose(1, false, nullptr), 3 + i % 2, 5, 24.0, false, 6);
+        check(chat.choose(1, false, nullptr) == DrafterKind::Block && !chat.probing,
+              "W7 short-ctx chat: conversational blocks (~55% acc) do not prematurely probe MTP at round 4");
+        for (int i = 0; i < chat.kMinDwell - chat.kFastProseDwell; ++i)
+            chat.observe_round(chat.choose(1, false, nullptr), 3 + i % 2, 5, 24.0, false, 6);
+        check(chat.choose(1, false, nullptr) == DrafterKind::Mtp && chat.probing,
+              "W7 short-ctx chat: borderline <=58% acc chat probes MTP cleanly at kMinDwell");
+        for (int i = 0; i < chat.kProbeLen; ++i)
+            chat.observe_round(chat.choose(1, false, nullptr), 3 + i % 2, 5, i ? 17.0 : 250.0, false, 6, i == 0);
+        check(chat.active == DrafterKind::Mtp && !chat.probing,
+              "W7 short-ctx chat: steady MTP win survives deferred flush spike");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -921,6 +1110,7 @@ int main() {
     test_rate_lead();
     test_plain_solo_by_yield();
     test_plain_c2_noise();
+    test_wave7_hybrid_arbiter();
     std::printf(g_fail ? "%d FAILED\n" : "all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

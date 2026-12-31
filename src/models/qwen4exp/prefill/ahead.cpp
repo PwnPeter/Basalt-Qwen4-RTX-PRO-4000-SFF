@@ -134,17 +134,28 @@ bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
         if (m.ahead_pre_job.size() != (size_t) m.g->n_expert) m.ahead_pre_job.assign((size_t) m.g->n_expert, -1);
         else std::fill(m.ahead_pre_job.begin(), m.ahead_pre_job.end(), -1);
         std::vector<Stager::Job> pre_js;
-        pre_js.reserve(std::min<size_t>(want_stage.size(), (size_t) Stager::kPrefetchSlots));
+        std::vector<int32_t> pre_experts;
+        const size_t pre_cap = std::min<size_t>(want_stage.size(), (size_t) Stager::kPrefetchSlots);
+        pre_js.reserve(pre_cap);
+        pre_experts.reserve(pre_cap);
         for (size_t i = 0; i < want_stage.size() && (int) pre_js.size() < Stager::kPrefetchSlots; ++i) {
             const int32_t e = want_stage[i].second;
             const uint8_t* bl = m.src->blob(L, e);
             if (bl == nullptr) continue;
-            m.ahead_pre_job[(size_t) e] = (int32_t) pre_js.size();
             pre_js.push_back(make_job(*m.src, L, e, bl, (size_t) lay0.blob_size(L, e)));
+            pre_experts.push_back(e);
         }
         if (!pre_js.empty()) {
+            // Order selected lookahead jobs by ascending (fd, off) for sequential NVMe LBA access.
+            const std::vector<size_t> ord = order_jobs_by_lba(pre_js.data(), pre_js.size());
+            std::vector<Stager::Job> sorted_pre;
+            sorted_pre.reserve(pre_js.size());
+            for (size_t idx = 0; idx < ord.size(); ++idx) {
+                sorted_pre.push_back(pre_js[ord[idx]]);
+                m.ahead_pre_job[(size_t) pre_experts[ord[idx]]] = (int32_t) idx;
+            }
             m.ahead_pre_layer = L;
-            m.stager->start_prefetch(std::move(pre_js));
+            m.stager->start_prefetch(std::move(sorted_pre));
         }
     }
 
@@ -163,15 +174,20 @@ bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
             l2_experts.push_back(pick.expert);
         }
         if (!l2_js.empty()) {
+            const std::vector<size_t> ord = order_jobs_by_lba(l2_js.data(), l2_js.size());
+            std::vector<Stager::Job> sorted_l2;
+            sorted_l2.reserve(l2_js.size());
+            m.ahead_l2_job.assign((size_t) m.g->n_expert, -1);
+            for (size_t idx = 0; idx < ord.size(); ++idx) {
+                sorted_l2.push_back(l2_js[ord[idx]]);
+                m.ahead_l2_job[(size_t) l2_experts[ord[idx]]] = (int32_t) idx;
+            }
             if (!m.ahead_stager) {
                 m.ahead_stager = std::make_unique<Stager>();
                 m.ahead_stager->init((size_t) MAXBLOB(), 2);
             }
-            m.ahead_stager->start(std::move(l2_js));
+            m.ahead_stager->start(std::move(sorted_l2));
             m.ahead_l2_layer = L + 1;
-            m.ahead_l2_job.assign((size_t) m.g->n_expert, -1);
-            for (size_t i = 0; i < l2_experts.size(); ++i)
-                m.ahead_l2_job[(size_t) l2_experts[i]] = (int32_t) i;
         }
     }
     return true;

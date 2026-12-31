@@ -20,6 +20,12 @@ inline constexpr int stager_ring_depth(bool any_file, int file_ring = kSsdFileRi
     return any_file ? file_ring : mem_ring;
 }
 
+/// Threads of the next layer's prefetch lane. A file read blocks its thread, so each is a read in flight, up to the I/O
+/// budget's; two keep up with copies out of RAM.
+inline constexpr size_t prefetch_threads(size_t jobs, bool any_file, int io_threads, int copy_threads) {
+    return std::min(jobs, (size_t) std::max(1, any_file ? io_threads : std::min(copy_threads, 2)));
+}
+
 /// Under `--ram-reserve-mib > 0` (e.g. 87040 MiB dual-GPU Strix Halo coexistence), never issue OS read-ahead hints
 /// on file/mmap-backed expert blobs so Linux OS `Cached` page-cache delta stays near zero.
 inline constexpr bool skip_willneed_for_ram_reserve(uint64_t ram_reserve_bytes) {

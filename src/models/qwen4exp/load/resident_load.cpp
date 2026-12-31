@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -182,8 +183,10 @@ int resident_load(Context& context) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
             // cache that the refill passes through once, so two chunks' worth are funded; the read-time cap
-            // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.
-            const int64_t allow = std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
+            // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.  A server whose refill reads past that cache
+            // (Engine::refill_slots) leaves nothing in it, and fewer chunks stream the file's experts fewer times.
+            const bool direct = o.serve && stages.empty() && basalt::core::refills_direct(cache_fill_bytes >= expert_total_bytes);
+            const int64_t allow = direct ? xcache.slots() : std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
                                   (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
             const auto funded = [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; };
             const int64_t cap = std::min<int64_t>(auto_ceiling, kMaxAutoChunk);

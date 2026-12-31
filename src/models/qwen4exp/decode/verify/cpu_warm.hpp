@@ -1,14 +1,13 @@
 #pragma once
 
 #include "common.hpp"
-#include "../decode_ssd_stager.hpp"
+#include "../cpu_warm_policy.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include <atomic>
-#include <memory>
 #include <vector>
 
 namespace basalt::core {
@@ -25,7 +24,6 @@ struct CpuWarm {
     int n_expert = 0, n_embd = 0, k = 0;
     size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
     ExpertSource* src = nullptr;
-    std::shared_ptr<DecodeSsdStager> ssd_stager;   ///< shared decode O_DIRECT stager for SSD next-layer prefetch
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
@@ -39,9 +37,6 @@ struct CpuWarm {
 
 namespace verify_detail {
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
-void warm_score_slice(void* ctx, int layer, int n_tok, const uint8_t* xq,
-                      int e0, int e1, float* logits, const std::atomic<bool>& stop);
-bool warm_resolve_ssd_extent(void* ctx, int layer, int expert, SsdExpertReq& out);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4);
 bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs);

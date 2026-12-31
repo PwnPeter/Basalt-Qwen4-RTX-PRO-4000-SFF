@@ -15,8 +15,8 @@ inline constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 
 namespace mx_cpasync {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void mx_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
-    ptx::cp_async_ca_16(smem_ptr, gmem_ptr);
+__device__ __forceinline__ void mx_cp_async_w_16(void* smem_ptr, const void* gmem_ptr, uint64_t policy) {
+    ptx::cp_async_cg_16_hint(smem_ptr, gmem_ptr, policy);
 }
 __device__ __forceinline__ void mx_cp_async_commit() { ptx::cp_async_commit(); }
 template <int N>
@@ -68,6 +68,7 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
 
     float acc[CT][kChains][4] = {};
     constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t w_policy = ptx::evict_first_policy();
 
     auto issue_chunk = [&](int chunk_idx, int stage) {
         if (chunk_idx >= n_chunks) return;
@@ -75,8 +76,8 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
         for (int r = wp; r < RPB; r += WPB) {
             const uint8_t* src = w0 + (int64_t) r * rb + (int64_t) chunk_idx * kChunkBytes;
             uint8_t* dst = reinterpret_cast<uint8_t*>(smem.s_w[stage][r]);
-            mx_cp_async_ca_16(dst + lane * 16, src + lane * 16);
-            if (lane == 0) mx_cp_async_ca_16(dst + 512, src + 512);
+            mx_cp_async_w_16(dst + lane * 16, src + lane * 16, w_policy);
+            if (lane == 0) mx_cp_async_w_16(dst + 512, src + 512, w_policy);
         }
     };
 
@@ -124,10 +125,10 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 if (ct > 0 && col0 + 8 * ct >= ncols) break;
-                const uint32_t q0 = xg[ct] ? __ldg(xg[ct] + 9 * u + 1 + t) : 0u;
-                const uint32_t q1 = xg[ct] ? __ldg(xg[ct] + 9 * u + 5 + t) : 0u;
-                const float d0 = x0[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
-                const float d1 = x1[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
+                const uint32_t q0 = xg[ct] ? xg[ct][9 * u + 1 + t] : 0u;
+                const uint32_t q1 = xg[ct] ? xg[ct][9 * u + 5 + t] : 0u;
+                const float d0 = x0[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u))) : 0.0f;
+                const float d1 = x1[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u))) : 0.0f;
                 float c[4];
                 uint32_t b00, b01, b10, b11;
                 mxmma::s8x4_half2(q0, b00, b01);

@@ -20,30 +20,26 @@ __device__ __forceinline__ int exl3_bytesum_dev(uint32_t state) {
 }
 
 // one block per (head, token), one thread per value
-__global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, const int32_t* __restrict__ tokens,
+__global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(const __grid_constant__ PleDev d,
+                                                                      const int32_t* __restrict__ tokens,
                                                                       const int32_t* __restrict__ prev2,
                                                                       float* __restrict__ out) {
+    static_assert(NGRAM_SIZE == 3);
     const int h = blockIdx.x, t = blockIdx.y, hd = d.hd;
     __shared__ uint32_t s_row;
     __shared__ uint16_t s_w[(PLE_ROW_BYTES_MAX + 1) / 2];
     if (threadIdx.x == 0) {
         // the token's predecessors, oldest first: prev2, then the window's earlier tokens
-        int32_t p[2];
-        for (int s = 0; s < 2; ++s) {
-            const int j = t - 2 + s;   // index into the window; negative reads prev2
-            p[s] = j >= 0 ? tokens[j] : *(const volatile int32_t*) (prev2 + 2 + j);
-        }
-        int64_t ctx[NGRAM_SIZE];
-        ctx[0] = tokens[t];
-        bool cut = false;
-        for (int s = 1; s < NGRAM_SIZE; ++s) {
-            const int32_t v = cut ? TOKEN_NULL : p[(NGRAM_SIZE - 1) - s];
-            cut = cut || v < 0 || v == d.consts.eos;
-            ctx[s] = cut ? d.consts.eos : v;
-        }
+        const int32_t p0 = (t - 2 >= 0) ? tokens[t - 2] : *(const volatile int32_t*) (prev2 + 0);
+        const int32_t p1 = (t - 1 >= 0) ? tokens[t - 1] : *(const volatile int32_t*) (prev2 + 1);
+        const int64_t ctx0 = tokens[t];
+        const bool cut1 = p1 < 0 || p1 == d.consts.eos;
+        const int64_t ctx1 = cut1 ? d.consts.eos : p1;
+        const bool cut2 = cut1 || p0 < 0 || p0 == d.consts.eos;
+        const int64_t ctx2 = cut2 ? d.consts.eos : p0;
         const int n = h / HEADS_PER_NGRAM + 2;
-        uint64_t mixed = (uint64_t) ctx[0] * d.consts.mult[0];
-        for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * d.consts.mult[j];
+        uint64_t mixed = (uint64_t) ctx0 * d.consts.mult[0] ^ (uint64_t) ctx1 * d.consts.mult[1];
+        if (n > 2) mixed ^= (uint64_t) ctx2 * d.consts.mult[2];
         s_row = (uint32_t) (mixed % d.consts.vocab[h] + d.consts.offset[h]);
     }
     __syncthreads();

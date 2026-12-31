@@ -28,6 +28,43 @@ void order_loan_return(std::vector<LentEntry>& entries, const std::vector<uint32
     });
 }
 
+size_t aim_loan_return(std::vector<LentEntry>& lent, const std::vector<uint32_t>& hist, const std::vector<int32_t>& profile,
+                       const std::vector<int32_t>& residency, const std::vector<uint8_t>& on_file) {
+    const size_t n = hist.size();
+    if (n == 0 || profile.size() != n || residency.size() != n || on_file.size() != n) return 0;
+    std::vector<uint8_t> out(n, 0);
+    std::vector<LentEntry> back, missing;   // the entries SSD experts may take, and those experts
+    for (const LentEntry& x : lent) {
+        out[(size_t) x.first] = 1;
+        if (on_file[(size_t) x.first]) back.push_back(x);
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (residency[i] < 0 && on_file[i] && !out[i] && hist[i] > 0) missing.emplace_back((int32_t) i, 0);
+    order_loan_return(back, hist, profile);
+    order_loan_return(missing, hist, profile);
+    std::erase_if(lent, [&](const LentEntry& x) { return on_file[(size_t) x.first] != 0; });
+    size_t changed = 0;
+    for (; changed < back.size() && changed < missing.size(); ++changed) {   // the most-routed for the least-routed
+        LentEntry& x = back[back.size() - 1 - changed];
+        if (hist[(size_t) missing[changed].first] <= hist[(size_t) x.first]) break;
+        x.first = missing[changed].first;
+    }
+    lent.insert(lent.end(), back.begin(), back.end());
+    std::sort(lent.begin(), lent.end());
+    return changed;
+}
+
+bool drive_fed(const std::vector<int32_t>& residency, const std::vector<uint8_t>& on_file) {
+    if (on_file.size() != residency.size()) return false;
+    size_t out = 0, on_disk = 0;
+    for (size_t i = 0; i < residency.size(); ++i) {
+        if (residency[i] >= 0) continue;
+        ++out;
+        if (on_file[i] != 0) ++on_disk;
+    }
+    return 2 * on_disk > out;
+}
+
 std::optional<std::string> latched_loan_return_error(bool wait, bool multi_slot, const std::string& failed) {
     if (wait && multi_slot && !failed.empty()) return "expert loan return failed: " + failed;
     return std::nullopt;

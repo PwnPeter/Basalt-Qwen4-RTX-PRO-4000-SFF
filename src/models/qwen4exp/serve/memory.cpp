@@ -2,6 +2,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/loader.hpp"
@@ -46,6 +47,41 @@ void Engine::relend() {   // the prompt path's loans: each part's end of the slo
         p.first_now = -1;   // laid out again at the next loan
     }
     o.prefill_chunk = shared;
+}
+
+// Queues the slots' experts from RAM or the file. The OS file cache may serve the file's when they are few or the host has
+// its RAM to itself. An SSD tier beside reserved RAM reads them past it, and so does a pressure cut that comes back.
+bool Engine::refill_slots(basalt::core::ExpertCache& xc, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err) {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    auto* stage = drive.d.ssd_stager.get();
+    std::vector<std::pair<int32_t, int32_t>> held;
+    std::vector<basalt::core::SsdExpertReq> disk;
+    if (stage != nullptr && &xc == &xcache && stages.empty() &&
+        (drive.d.pressure.restoring() || basalt::core::refills_direct(all_experts_resident)))
+        for (const auto& [id, slot] : fills) {
+            const int64_t l = id / g.n_expert, ex = id % g.n_expert;
+            int fd = -1;
+            uint64_t pos = 0;
+            if (srcp->file_extent(l, ex, fd, pos))
+                disk.push_back({slot, fd, pos, (size_t) lay.blob_size(l, ex), srcp->blob(l, ex)});
+            else held.emplace_back(id, slot);
+        }
+    if (disk.empty() || !stage->configure(lay.max_blob, basalt::core::decode_io_budget()))
+        return xc.refill_queued(*srcp, fills, err);
+    const bool ok = stage->stream(disk.data(), disk.size(), [&](const auto* items, const auto* blobs, int n) {
+        for (int j = 0; j < n; ++j)
+            if (!xc.fill_slot_queued(items[j].expert, blobs[j], err, (int64_t) items[j].bytes)) {
+                std::string drain;
+                (void) xc.sync_queued(drain, true);
+                return false;
+            }
+        return xc.sync_queued(err, true);   // the bank may be read into again after the fence
+    });
+    if (!ok) {
+        if (err.empty()) err = "short read refilling expert slots";
+        return false;
+    }
+    return held.empty() || xc.refill_queued(*srcp, held, err);
 }
 
 // The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM

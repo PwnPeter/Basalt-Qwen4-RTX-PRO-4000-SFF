@@ -61,6 +61,58 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     check("candidate_path_slots");
 }
 
+__device__ __forceinline__ void candidate_tree_expand_node(
+    int node_idx, int r, int lane, int warp, int warps, int top, int rank, int stride,
+    const float* __restrict__ lp_rows, const float* __restrict__ h, const uint16_t* __restrict__ pred,
+    const uint16_t* __restrict__ succ, const float* __restrict__ u_scale, const float* __restrict__ c_scale,
+    float* ph, float* edge_s, float* pool_score, int32_t* pool_tok, uint8_t* pool_active,
+    int32_t expand_dep, int32_t expand_tok, float expand_base) {
+    const int p = expand_dep;
+    const int32_t prev = expand_tok;
+    const float* row = lp_rows + (size_t) p * stride;
+    ph[r] = prev >= 0 ? __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r] : 0.0f;
+    __syncthreads();
+    for (int k = warp; k < top; k += warps) {
+        const int32_t cand = __float_as_int(row[2 + 2 * k]);
+        float v = 0.0f;
+        if (cand >= 0) {
+            for (int i = lane; i < rank; i += 32)
+                v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) {
+            const float us = u_scale ? u_scale[p] : 1.0f;
+            const float cs = c_scale ? c_scale[p] : 1.0f;
+            edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v) : -INFINITY;
+        }
+    }
+    __syncthreads();
+    if (r == 0) {
+        float m = -INFINITY;
+        for (int k = 0; k < top; ++k)
+            if (!isnan(edge_s[k]) && edge_s[k] > m) m = edge_s[k];
+        float z = 0.0f;
+        if (isfinite(m)) {
+            for (int k = 0; k < top; ++k)
+                if (isfinite(edge_s[k])) z += expf(edge_s[k] - m);
+        }
+        const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
+        const int base_idx = node_idx * top;
+        for (int k = 0; k < top; ++k) {
+            const int32_t cand = __float_as_int(row[2 + 2 * k]);
+            if (cand >= 0 && isfinite(edge_s[k])) {
+                pool_score[base_idx + k] = expand_base + (edge_s[k] - lse);
+                pool_tok[base_idx + k] = cand;
+                pool_active[base_idx + k] = 1;
+            } else {
+                pool_active[base_idx + k] = 0;
+            }
+        }
+    }
+    __syncthreads();
+}
+
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
@@ -97,54 +149,9 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     }
     __syncthreads();
 
-    auto expand_node = [&](int node_idx) {
-        const int p = expand_dep;
-        const int32_t prev = expand_tok;
-        const float* row = lp_rows + (size_t) p * stride;
-        ph[r] = prev >= 0 ? __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r] : 0.0f;
-        __syncthreads();
-        for (int k = warp; k < top; k += warps) {
-            const int32_t cand = __float_as_int(row[2 + 2 * k]);
-            float v = 0.0f;
-            if (cand >= 0) {
-                for (int i = lane; i < rank; i += 32)
-                    v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
-            }
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            if (lane == 0) {
-                const float us = u_scale ? u_scale[p] : 1.0f;
-                const float cs = c_scale ? c_scale[p] : 1.0f;
-                edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v) : -INFINITY;
-            }
-        }
-        __syncthreads();
-        if (r == 0) {
-            float m = -INFINITY;
-            for (int k = 0; k < top; ++k)
-                if (!isnan(edge_s[k]) && edge_s[k] > m) m = edge_s[k];
-            float z = 0.0f;
-            if (isfinite(m)) {
-                for (int k = 0; k < top; ++k)
-                    if (isfinite(edge_s[k])) z += expf(edge_s[k] - m);
-            }
-            const float lse = (isfinite(m) && z > 0.0f) ? m + logf(z) : 0.0f;
-            const int base_idx = node_idx * top;
-            for (int k = 0; k < top; ++k) {
-                const int32_t cand = __float_as_int(row[2 + 2 * k]);
-                if (cand >= 0 && isfinite(edge_s[k])) {
-                    pool_score[base_idx + k] = expand_base + (edge_s[k] - lse);
-                    pool_tok[base_idx + k] = cand;
-                    pool_active[base_idx + k] = 1;
-                } else {
-                    pool_active[base_idx + k] = 0;
-                }
-            }
-        }
-        __syncthreads();
-    };
-
-    if (max_depth > 0 && n_nodes > 1) expand_node(0);
+    if (max_depth > 0 && n_nodes > 1)
+        candidate_tree_expand_node(0, r, lane, warp, warps, top, rank, stride, lp_rows, h, pred, succ, u_scale, c_scale,
+                                   ph, edge_s, pool_score, pool_tok, pool_active, expand_dep, expand_tok, expand_base);
 
     for (int node = 1; node < n_nodes; ++node) {
         float score = -INFINITY;
@@ -199,7 +206,10 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             expand_base = node_score[node];
         }
         __syncthreads();
-        if (node + 1 < n_nodes && expand_dep < max_depth) expand_node(node);
+        if (node + 1 < n_nodes && expand_dep < max_depth)
+            candidate_tree_expand_node(node, r, lane, warp, warps, top, rank, stride, lp_rows, h, pred, succ, u_scale,
+                                       c_scale, ph, edge_s, pool_score, pool_tok, pool_active, expand_dep, expand_tok,
+                                       expand_base);
     }
 
     if (r == 0) {
@@ -213,6 +223,37 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             out->mask[i] = node_mask[i];
         }
     }
+}
+
+__device__ __forceinline__ void candidate_tree_pairs_best(float& score, int& index) {
+    const int bits = __float_as_int(score);
+    const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+    const int top_key = __reduce_max_sync(0xffffffffu, key);
+    const int win = __reduce_min_sync(0xffffffffu, key == top_key && index >= 0 ? index : 64);
+    score = __shfl_sync(0xffffffffu, score, win & 31);
+    index = win == 64 ? -1 : win;
+}
+
+__device__ __forceinline__ void candidate_tree_pairs_row_best(int n, int lane, int top, const float* pool,
+                                                              float* rb_score, int* rb_k) {
+    float b = -INFINITY;
+    int bk = -1;
+    for (int k = lane; k < top; k += 32)
+        if (pool[n * top + k] > b) b = pool[n * top + k], bk = k;
+    candidate_tree_pairs_best(b, bk);
+    if (lane == 0) rb_score[n] = b, rb_k[n] = bk;
+    __syncwarp();
+}
+
+__device__ __forceinline__ void candidate_tree_pairs_expand(int n, int lane, int top, const float* __restrict__ pairs,
+                                                            const int32_t* node_dep, const int32_t* node_k,
+                                                            const float* node_score, float* pool, float* rb_score,
+                                                            int* rb_k) {
+    const int p = node_dep[n];
+    const float* nr = pairs + ((size_t) p * top + node_k[n]) * top;
+    for (int k = lane; k < top; k += 32) pool[n * top + k] = node_score[n] + nr[k];
+    __syncwarp();
+    candidate_tree_pairs_row_best(n, lane, top, pool, rb_score, rb_k);
 }
 
 // Grow the same tree as candidate_tree_kernel from the normalized rows. Each expanded node keeps
@@ -234,34 +275,6 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     const int lane = threadIdx.x;
     const int32_t a0 = *anchor;
 
-    // The highest score, then the lowest index. Row and pool indices both belong to lane index % 32.
-    // Order the float bits as signed integers, tying the two zeros. Read the winner's original bits.
-    const auto best = [](float& score, int& index) {
-        const int bits = __float_as_int(score);
-        const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
-        const int top_key = __reduce_max_sync(0xffffffffu, key);
-        const int win = __reduce_min_sync(0xffffffffu, key == top_key && index >= 0 ? index : 64);
-        score = __shfl_sync(0xffffffffu, score, win & 31);
-        index = win == 64 ? -1 : win;
-    };
-    // row n's best entry into rb_score[n], rb_k[n] (-1: none)
-    const auto row_best = [&](int n) {
-        float b = -INFINITY;
-        int bk = -1;
-        for (int k = lane; k < top; k += 32)
-            if (pool[n * top + k] > b) b = pool[n * top + k], bk = k;
-        best(b, bk);
-        if (lane == 0) rb_score[n] = b, rb_k[n] = bk;
-        __syncwarp();
-    };
-    // node n's children into its pool row, when it has them
-    const auto expand = [&](int n) {
-        const int p = node_dep[n];
-        const float* nr = pairs + ((size_t) p * top + node_k[n]) * top;
-        for (int k = lane; k < top; k += 32) pool[n * top + k] = node_score[n] + nr[k];
-        __syncwarp();
-        row_best(n);
-    };
     if (lane == 0) {
         node_tok[0] = a0;
         node_par[0] = -1;
@@ -272,11 +285,12 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     }
     rb_k[lane] = -1;
     __syncwarp();
-    if (max_depth > 0 && n_nodes > 1) expand(0);
+    if (max_depth > 0 && n_nodes > 1)
+        candidate_tree_pairs_expand(0, lane, top, pairs, node_dep, node_k, node_score, pool, rb_score, rb_k);
     for (int node = 1; node < n_nodes; ++node) {
         int br = lane < node && rb_k[lane] >= 0 ? lane : -1;   // a row never expanded has no entries (nor a score)
         float b = br >= 0 ? rb_score[lane] : -INFINITY;
-        best(b, br);
+        candidate_tree_pairs_best(b, br);
         if (br >= 0) {
             const int k = rb_k[br];
             __syncwarp();
@@ -290,8 +304,9 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
                 node_edge_p[node] = expf(b - node_score[br]);
             }
             __syncwarp();
-            row_best(br);
-            if (node + 1 < n_nodes && node_dep[node] < max_depth) expand(node);
+            candidate_tree_pairs_row_best(br, lane, top, pool, rb_score, rb_k);
+            if (node + 1 < n_nodes && node_dep[node] < max_depth)
+                candidate_tree_pairs_expand(node, lane, top, pairs, node_dep, node_k, node_score, pool, rb_score, rb_k);
         } else {
             if (lane == 0) {
                 node_tok[node] = 0;

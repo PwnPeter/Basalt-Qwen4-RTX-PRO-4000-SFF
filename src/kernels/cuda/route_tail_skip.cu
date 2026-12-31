@@ -12,8 +12,9 @@ namespace {
 
 // One block, one thread per window entry.
 __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
-                                                                           ResidentTabs held, int n, int k, int R,
-                                                                           int n_expert, unsigned long long* counts) {
+                                                                           const __grid_constant__ ResidentTabs held,
+                                                                           int n, int k, int R, int n_expert,
+                                                                           unsigned long long* counts) {
     __shared__ int32_t s_ids[kRouteTailSkipMax];
     __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
     const int tid = threadIdx.x;

@@ -3,6 +3,7 @@
 #include "common.hpp"
 #include "direct_fd_cache.hpp"
 #include "io_budget_pacer.hpp"
+#include "ssd_direct_reader.hpp"
 #include "ssd_lookahead_policy.hpp"
 #include "stage_ring.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -62,14 +63,23 @@ struct Stager {
     StageRing ring;
     size_t buffer_bytes = 0;
     const uint8_t* staged[kBufMax]{};   // the wanted bytes may start inside an aligned disk read
-    // per-(fd, file_identity) cached unbuffered descriptors opened once per model file, closed in ~Stager
+    // per-(fd, file_identity) cached unbuffered descriptors (fallback only; hot SSD path uses lock-free DirectFile)
     std::mutex direct_mu_;
     DirectFdCache directs;
+    PrefillDirectReader direct_reader_;
+    PrefillDirectReader pre_direct_reader_;
     IoBudgetPacer pacer_;
+    int direct_inflight_ = kIoThreads;
+    int pre_direct_inflight_ = 8;
+    size_t direct_burst_bytes_ = SIZE_MAX;
+    size_t pre_direct_burst_bytes_ = SIZE_MAX;
+    bool main_use_direct_ = false;
+    bool pre_use_direct_ = false;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the
     // previous layer can never take a job of this one)
     std::atomic<uint64_t> head{0};
     std::atomic<int> active{0};
+    std::atomic<bool> main_abort{false};
     uint32_t gen = 0;
 
     // Non-blocking lookahead prefetch lane using dedicated slots [kRing, kBufMax) and dedicated worker threads so
@@ -96,8 +106,8 @@ struct Stager {
 
     bool init(size_t blob_bytes, int nthreads);
     ~Stager();
-    void work();
-    void work_prefetch();
+    void work(int tid);
+    void work_prefetch(int tid);
     void ensure_range(size_t first, size_t end);
     void open_directs(const std::vector<Job>& js);
     const uint8_t* read_job(const Job& jb, uint8_t* dst, int j, bool allow_ahead);

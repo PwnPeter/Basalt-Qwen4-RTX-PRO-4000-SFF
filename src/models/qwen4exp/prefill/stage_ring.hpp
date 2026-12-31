@@ -25,6 +25,14 @@ public:
         for (int i = 0; i < active_depth_; ++i) tickets_[i].store(0, std::memory_order_relaxed);
     }
     bool acquire(int job) const { return wait_for(job, 0); }
+    bool try_acquire(int job) const {
+        const int d = active_depth_;
+        return tickets_[job % d].load(std::memory_order_acquire) == 2 * (job / d);
+    }
+    bool cancelled(int job) const {
+        const int d = active_depth_;
+        return tickets_[job % d].load(std::memory_order_acquire) < 0;
+    }
     bool ready(int job) const { return wait_for(job, 1); }
     void publish(int job) { advance(job, 0); }
     void issued(int job) { advance(job, 1); }

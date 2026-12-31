@@ -282,40 +282,40 @@ void Engine::apply_pending(bool wait, bool exchanges) {
     promoted.clear();
 }
 
-void Engine::refresh_file_tier_flags() {
-    if (srcp == nullptr || srcp != &src || g.n_layers <= 0 || g.n_expert <= 0 || host_res.empty()) {
-        file_tier_flags_.clear();
-        return;
-    }
+void Engine::refresh_file_tier_flags(const std::vector<int32_t>& res) {
+    file_tier_flags_.clear();
+    if (srcp == nullptr || srcp != &src || g.n_layers <= 0 || g.n_expert <= 0) return;
     const size_t total = (size_t) g.n_layers * (size_t) g.n_expert;
-    if (host_res.size() < total) {
-        file_tier_flags_.clear();
-        return;
+    if (res.size() < total) return;
+    auto on_disk = [&](size_t i) {
+        int fd = -1;
+        uint64_t foff = 0;
+        return srcp->file_extent((int64_t) (i / (size_t) g.n_expert), (int64_t) (i % (size_t) g.n_expert), fd, foff);
+    };
+    for (size_t i = 0; i < total; ++i) {
+        if (res[i] >= 0 || !on_disk(i)) continue;
+        if (file_tier_flags_.empty()) file_tier_flags_.resize(total, 0);
+        file_tier_flags_[i] = 1;
     }
-    file_tier_flags_.assign(total, 0);
-    bool any_file = false;
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        const size_t off = (size_t) l * (size_t) g.n_expert;
-        for (int64_t e = 0; e < g.n_expert; ++e) {
-            if (host_res[off + (size_t) e] >= 0) continue;
-            int fd = -1;
-            uint64_t foff = 0;
-            if (srcp->file_extent(l, e, fd, foff)) {
-                file_tier_flags_[off + (size_t) e] = 1;
-                any_file = true;
-            }
-        }
+    // Only an active SSD tier needs the disk-backed eviction cost of a possible VRAM victim.
+    if (!file_tier_flags_.empty()) {
+        for (size_t i = 0; i < total; ++i)
+            if (res[i] >= 0 && on_disk(i)) file_tier_flags_[i] = 1;
     }
-    if (!any_file) file_tier_flags_.clear();
 }
 
-SwapRankInput Engine::rank_input() {
-    refresh_file_tier_flags();
+SwapRankInput Engine::rank_input(const std::vector<int32_t>& res) {
+    refresh_file_tier_flags(res);
     const bool ssd_active = !file_tier_flags_.empty();
-    sticky_experts_.refresh_bonuses(host_res, ssd_active);
+    sticky_experts_.refresh_bonuses(res, ssd_active);
     const std::span<const int32_t> peers = peer.valid() ? std::span<const int32_t>(peer.residency()) : std::span<const int32_t>{};
-    return {g.n_layers, g.n_expert, drive.d.usage, host_res, prof_rank, peers, loan_return_.state.protected_experts,
-            file_tier_flags_, sticky_experts_.bonus_span(ssd_active)};
+    std::span<const uint8_t> held = loan_return_.state.protected_experts;
+    if (ssd_active && held.empty() && !peer.valid() && src.complement_ready() && src.spares_free() == 0) {
+        hold_ram_experts(res, file_tier_flags_, ram_held_);
+        held = ram_held_;
+    }
+    return {g.n_layers, g.n_expert, drive.d.usage, res, prof_rank, peers, held, file_tier_flags_,
+            sticky_experts_.bonus_span(ssd_active)};
 }
 
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
@@ -328,26 +328,25 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
-    const SwapRankInput input = rank_input();
-    const bool ssd_active = !file_tier_flags_.empty();
-    const size_t raw_base = (size_t) o.adapt_swaps;
-    const size_t raw_cap = xq_saturated ? raw_base * (size_t) kSatBoost : raw_base;
-    const size_t cap = sticky_experts_.effective_ssd_swap_cap(raw_cap, ssd_active);
-    const size_t base = std::min(raw_base, cap);
+    if (!batch_adapt || (xq_stage != 0 && !(xq_stage == 2 && xq_direct_)) || (ba_win + 1) % o.adapt_every != 0) return;
+    ahead_res_ = host_res;   // a direct round in flight lands before the next one is planned
+    for (const XSwap& x : xq) ahead_res_[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+    const SwapRankInput input = rank_input(ahead_res_);
+    const auto budget = sticky_experts_.swap_budget((size_t) o.adapt_swaps, (size_t) kSatBoost, xq_saturated,
+                                                    !file_tier_flags_.empty());
     ahead_across_ = xq_across;
-    ahead_base_ = base;
-    ahead_cap_ = cap;
-    ahead_satn_ = raw_base * (size_t) kSatRatio;
+    ahead_base_ = budget.base;
+    ahead_cap_ = budget.cap;
+    ahead_satn_ = (size_t) o.adapt_swaps * (size_t) kSatRatio;
     ahead_in_.take(input);
-    ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+    ahead_sat_ = rank_swaps(input, ahead_across_, ahead_base_, ahead_cap_, ahead_satn_, ahead_swaps_);
     ahead_ready_ = true;
 }
 
 bool Engine::adapt() {
     const bool timing = basalt::core::diagnostics().decode_timing;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
-    const SwapRankInput input = rank_input();
+    const SwapRankInput input = rank_input(host_res);
     const size_t cap = sticky_experts_.effective_ssd_swap_cap((size_t) o.adapt_swaps, !file_tier_flags_.empty());
     rank_swaps(input, false, cap, cap, 0, ranked_swaps_);
     auto& swaps = ranked_swaps_;
@@ -473,13 +472,10 @@ bool Engine::xq_round() {
     xq_settle();
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
-    const SwapRankInput input = rank_input();
+    const SwapRankInput input = rank_input(host_res);
     const bool ssd_active = !file_tier_flags_.empty();
-    const size_t raw_base = (size_t) o.adapt_swaps;
-    const size_t raw_cap = xq_saturated ? raw_base * (size_t) kSatBoost : raw_base;
-    const size_t cap = sticky_experts_.effective_ssd_swap_cap(raw_cap, ssd_active);
-    const size_t base = std::min(raw_base, cap);
-    const size_t saturation = raw_base * (size_t) kSatRatio;
+    const auto [base, cap] = sticky_experts_.swap_budget((size_t) o.adapt_swaps, (size_t) kSatBoost, xq_saturated, ssd_active);
+    const size_t saturation = (size_t) o.adapt_swaps * (size_t) kSatRatio;
     if (ahead_ready_ && ahead_across_ == xq_across && ahead_base_ == base && ahead_cap_ == cap &&
         ahead_satn_ == saturation && ahead_in_.matches(input)) {
         ranked_swaps_.swap(ahead_swaps_);
@@ -589,6 +585,8 @@ bool Engine::xq_round() {
                                          "%lld skipped (no eligible victim), %lld rejected (victim margin)",
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
+    xq_direct_ = !peer.valid() && sticky_experts_.direct_round(
+        ssd_active, xq.size(), std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.xchg; }));
     if (!xq.empty()) {
         if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) {
             rollback_xq();
@@ -596,14 +594,15 @@ bool Engine::xq_round() {
         }
         xq_stage = 1;
         // Borrow idle pinned spares for 4K-aligned SSD promotions so their O_DIRECT reads overlap the current window;
-        // any unaligned or excess SSD promotions fall back cleanly to the 2-slot pinned bounce ring in xq_advance().
-        if (ssd_active && drive.d.ssd_stager && !peer.valid() && src.pinned_bytes() && src.spares_free() > 0) {
+        // any unaligned or excess SSD promotions fall back cleanly to the pinned ring in xq_advance().
+        if (ssd_active && !xq_direct_ && drive.d.ssd_stager && !peer.valid() && src.pinned_bytes() && src.spares_free() > 0) {
             const auto io_cfg = basalt::core::decode_io_budget();
+            const int max_staged = std::min(io_cfg.max_io_threads, basalt::core::DecodeReadQueue::kDepth);
             int staged = 0;
             for (XSwap& x : xq) {
                 if (x.xchg || !input.is_file((size_t) x.layer * g.n_expert + x.in)) continue;
                 if (x.stage.reserve(src, x.layer, x.in, (size_t) lay.blob_size(x.layer, x.in)) &&
-                    ++staged == io_cfg.max_io_threads)
+                    ++staged == max_staged)
                     break;
             }
             if (staged > 0) {
@@ -611,30 +610,44 @@ bool Engine::xq_round() {
                 stager->pacer().configure(io_cfg.to_io_budget());
                 ba_thr.run([this, stager, io_cfg] {
                     using Queue = basalt::core::DecodeReadQueue;
-                    Queue::Read reads[Queue::kDepth];
+                    Queue::Slot reads[Queue::kDepth];
                     SwapStage* borrowed[Queue::kDepth];
                     int n = 0;
-                    auto flush = [&] {
-                        if (!n) return;
-                        stager->promotions.run(borrowed[0]->fd, reads, n, io_cfg, stager->pacer(),
-                            [](int) { return true; }, [&](int i, const uint8_t*, bool) { borrowed[i]->ready = true; });
-                        n = 0;
-                    };
                     for (XSwap& x : xq) {
                         auto& s = x.stage;
                         if (!s.dst) continue;
-                        if (n == Queue::kDepth || (n && borrowed[0]->fd != s.fd)) flush();
                         borrowed[n] = &s;
-                        reads[n++] = {s.dst, s.pos, s.bytes};
+                        reads[n] = {s.fd, {s.dst, s.pos, s.bytes}, n};
+                        ++n;
                     }
-                    flush();
+                    stager->promotions.run_ordered(reads, n, io_cfg, stager->pacer(),
+                        [&](int i, const uint8_t*) { borrowed[i]->ready = true; });
                 });
                 ba_job = true;
             }
         }
     }
     sticky_experts_.observe_round(drive.d.usage, host_res, !file_tier_flags_.empty());
-    for (float& v : drive.d.usage) v *= fast_decay;
+    for (float& v : drive.d.usage) v *= xq_direct_ ? direct_decay : fast_decay;
+    return true;
+}
+
+bool Engine::promotion_ring(size_t slot_bytes) {
+    if (xq_ring_ != nullptr && slot_bytes <= xq_ring_slot_) return true;
+    const basalt::core::OnDevice on0(0);
+    if (xq_ring_ != nullptr) { cudaFreeHost(xq_ring_); xq_ring_ = nullptr; xq_ring_slot_ = 0; }
+    for (cudaEvent_t& ev : xq_ring_ev_)
+        if (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ev = nullptr;
+            return false;
+        }
+    if (cudaHostAlloc((void**) &xq_ring_, (size_t) PromotionRing::kSlots * slot_bytes, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        xq_ring_ = nullptr;
+        return false;
+    }
+    xq_ring_slot_ = slot_bytes;
     return true;
 }
 
@@ -719,56 +732,27 @@ bool Engine::xq_advance(bool wait) {
         xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
         if (deferred) {   // the RAM / SSD copies are queued once the next window is launched, and run beside it
-            const auto& lay_pre = basalt::kernels::cpu::expert_layout();
-            bool any_file_swap = false;
-            size_t max_swap_bytes = 0;
+            // an expert neither staged nor in pinned RAM, read from its file
+            const auto on_ssd = [this](const XSwap& x, int& fd, uint64_t& off) {
+                return !x.p2p && !x.stage.ready && !srcp->pinned(x.layer, x.in) && srcp->file_extent(x.layer, x.in, fd, off);
+            };
+            size_t ssd_bytes = 0;
             for (const XSwap& x : xq) {
-                if (x.p2p || x.stage.ready || srcp->pinned(x.layer, x.in)) continue;
                 int fd = -1;
                 uint64_t off = 0;
-                if (srcp->file_extent(x.layer, x.in, fd, off)) {
-                    any_file_swap = true;
-                    max_swap_bytes = std::max(max_swap_bytes, (size_t) lay_pre.blob_size(x.layer, x.in));
-                }
+                if (on_ssd(x, fd, off))
+                    ssd_bytes = std::max(ssd_bytes, (size_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in));
             }
-            bool ssd_bounce_ready = false;
-            auto stager = drive.d.ssd_stager;
+            const auto stager = drive.d.ssd_stager;
+            const bool ring = stager && ssd_bytes > 0 && promotion_ring(basalt::core::staged_buffer_bytes(ssd_bytes));
             basalt::prefill::DecodeIoBudgetConfig io_cfg;
-            if (any_file_swap && stager && max_swap_bytes > 0) {
-                const size_t need_bytes = basalt::core::staged_buffer_bytes(max_swap_bytes);
-                if (xq_ssd_buf_[0] == nullptr || need_bytes > xq_ssd_buf_bytes_) {
-                    const basalt::core::OnDevice on0(0);
-                    for (int s = 0; s < kXqSsdSlots; ++s) {
-                        if (xq_ssd_buf_[s] != nullptr) { cudaFreeHost(xq_ssd_buf_[s]); xq_ssd_buf_[s] = nullptr; }
-                    }
-                    xq_ssd_buf_bytes_ = 0;
-                    bool alloc_ok = true;
-                    for (int s = 0; s < kXqSsdSlots && alloc_ok; ++s) {
-                        if (cudaHostAlloc((void**) &xq_ssd_buf_[s], need_bytes, cudaHostAllocPortable) != cudaSuccess) {
-                            cudaGetLastError();
-                            alloc_ok = false;
-                        }
-                        if (alloc_ok && xq_ssd_ev_[s] == nullptr &&
-                            cudaEventCreateWithFlags(&xq_ssd_ev_[s], cudaEventDisableTiming) != cudaSuccess) {
-                            cudaGetLastError();
-                            alloc_ok = false;
-                        }
-                    }
-                    if (alloc_ok) {
-                        xq_ssd_buf_bytes_ = need_bytes;
-                    } else {
-                        for (int s = 0; s < kXqSsdSlots; ++s) {
-                            if (xq_ssd_buf_[s] != nullptr) { cudaFreeHost(xq_ssd_buf_[s]); xq_ssd_buf_[s] = nullptr; }
-                        }
-                    }
-                }
-                ssd_bounce_ready = xq_ssd_buf_[0] != nullptr && xq_ssd_ev_[0] != nullptr && xq_ssd_buf_bytes_ >= need_bytes;
-                if (ssd_bounce_ready) {
-                    io_cfg = basalt::core::decode_io_budget();
-                    stager->pacer().configure(io_cfg.to_io_budget());
-                }
+            if (ring) {
+                io_cfg = basalt::core::decode_io_budget();
+                stager->pacer().configure(io_cfg.to_io_budget());
             }
-            auto copies = [this, pw, timing, ssd_bounce_ready, stager, io_cfg] {
+            auto copies = [this, pw, timing, on_ssd, ring, stager, io_cfg] {
+                using Queue = basalt::core::DecodeReadQueue;
+                static_assert(PromotionRing::kHalf <= Queue::kDepth);
                 const basalt::core::OnDevice on0(0);
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
                 std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
@@ -776,70 +760,67 @@ bool Engine::xq_advance(bool wait) {
                     if (!xq[i].p2p) ord.push_back(i);
                 std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return xq[a].layer < xq[b].layer; });
                 uint64_t copied = 0;
-                int ssd_slot = 0;
-                bool ssd_live[kXqSsdSlots] = {};
-                for (size_t k = 0; k < ord.size(); ++k) {
-                    const uint32_t idx = ord[k];
-                    const XSwap& x = xq[idx];
-                    const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
-                    const uint8_t* b = nullptr;
-                    bool used_bounce = false;
-                    int efd = -1;
-                    uint64_t eoff = 0;
-                    if (x.stage.ready) {
-                        (void) srcp->blob(x.layer, x.in);   // account source read without faulting mapped pages
-                        b = x.stage.dst;
-                    } else if (ssd_bounce_ready && !srcp->pinned(x.layer, x.in) &&
-                               srcp->file_extent(x.layer, x.in, efd, eoff) && efd >= 0) {
-                        if (ssd_live[ssd_slot]) {
-                            (void) cudaEventSynchronize(xq_ssd_ev_[ssd_slot]);
-                            ssd_live[ssd_slot] = false;
+                const uint8_t* read[PromotionRing::kSlots] = {};
+                PromotionRing::run(
+                    ord.size(),
+                    [&](size_t k) {
+                        int fd = -1;
+                        uint64_t off = 0;
+                        return ring && on_ssd(xq[ord[k]], fd, off) ? fd : -1;
+                    },
+                    [&](int fd, int first, const size_t* of, int n) {
+                        Queue::Slot slots[PromotionRing::kHalf];
+                        for (int i = 0; i < n; ++i) {
+                            const XSwap& x = xq[ord[of[i]]];
+                            uint64_t off = 0;
+                            (void) on_ssd(x, fd, off);
+                            slots[i] = {fd,
+                                        {xq_ring_ + (size_t) (first + i) * xq_ring_slot_, off, (size_t) lay2.blob_size(x.layer, x.in)},
+                                        first + i};
+                            read[first + i] = nullptr;
                         }
-                        basalt::core::DecodeReadQueue::Read read{xq_ssd_buf_[ssd_slot], eoff, bytes};
-                        stager->promotions.run(efd, &read, 1, io_cfg, stager->pacer(), [](int) { return true; },
-                                               [&](int, const uint8_t* ptr, bool) { b = ptr; });
-                        if (b != nullptr) {
-                            (void) srcp->blob(x.layer, x.in);
-                            used_bounce = true;
+                        stager->promotions.run_ordered(slots, n, io_cfg, stager->pacer(),
+                                                       [&](int slot_idx, const uint8_t* blob) { read[slot_idx] = blob; });
+                    },
+                    [&](size_t k, int slot) {
+                        const XSwap& x = xq[ord[k]];
+                        const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
+                        const uint8_t* b = srcp->blob(x.layer, x.in);   // counts the read, without faulting mapped pages
+                        if (x.stage.ready) b = x.stage.dst;
+                        else if (slot >= 0 && read[slot] != nullptr) b = read[slot];
+                        if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
+                                                            cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                            xq_copy_ok[ord[k]] = 0;
+                            basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
+                                         (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
+                        } else if (timing) {
+                            copied += bytes;
                         }
-                    }
-                    if (b == nullptr) b = srcp->blob(x.layer, x.in);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
-                        xq_copy_ok[idx] = 0;
-                        basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
-                    } else {
-                        if (used_bounce) {
-                            if (cudaEventRecord(xq_ssd_ev_[ssd_slot], adapt_stream) == cudaSuccess) {
-                                ssd_live[ssd_slot] = true;
-                                ssd_slot = (ssd_slot + 1) % kXqSsdSlots;
-                            } else {
-                                (void) cudaStreamSynchronize(adapt_stream);
-                            }
+                        if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
+                            cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
+                                            adapt_stream) != cudaSuccess) {
+                            xq_word_failed = true;
+                            basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
+                                         cudaGetErrorString(cudaGetLastError()));
                         }
-                        if (timing) copied += bytes;
-                    }
-                    if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
-                        cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
-                                        adapt_stream) != cudaSuccess) {
-                        xq_word_failed = true;
-                        basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
-                                     cudaGetErrorString(cudaGetLastError()));
-                    }
-                }
+                    },
+                    [&](int half) {
+                        if (cudaEventRecord(xq_ring_ev_[half], adapt_stream) == cudaSuccess) return true;
+                        (void) cudaStreamSynchronize(adapt_stream);
+                        return false;
+                    },
+                    [&](int half) { (void) cudaEventSynchronize(xq_ring_ev_[half]); });
                 if (timing) adapt_in_bytes.fetch_add(copied, std::memory_order_relaxed);
                 if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record"))
                     for (auto& ok : xq_copy_ok) ok = 0;   // the drain failed: keep the incoming experts non-resident
                 (void) cudaStreamQuery(adapt_stream);
             };
-            // Pinned RAM copies and O_DIRECT pinned-bounce SSD copies both stream asynchronously on `ba_thr`
-            // without blocking the serving thread; only unpinned pageable RAM falls back to synchronous queueing.
+            // Pinned RAM copies and the ring's SSD copies both stream asynchronously on `ba_thr` without blocking the
+            // serving thread; only unpinned pageable RAM falls back to synchronous queueing.
             const bool all_async = std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
-                if (x.p2p || x.stage.ready || srcp->pinned(x.layer, x.in)) return true;
                 int fd = -1;
                 uint64_t off = 0;
-                return ssd_bounce_ready && srcp->file_extent(x.layer, x.in, fd, off);
+                return x.p2p || x.stage.ready || srcp->pinned(x.layer, x.in) || (ring && on_ssd(x, fd, off));
             });
             if (all_async)
                 ver.set_post_launch(std::move(copies));
@@ -952,6 +933,7 @@ int Engine::init_tiers() {
     // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer
     // margin.
     fast_decay = o.adapt_decay_set ? o.adapt_decay : 0.85f;
+    direct_decay = std::pow(fast_decay, std::min(1.0f, (float) o.adapt_every / 3.0f));   // the same decay a window
 
     peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
     // the rounds rank over all layers when at most one peer tier holds experts (not exclusively) and every layer's

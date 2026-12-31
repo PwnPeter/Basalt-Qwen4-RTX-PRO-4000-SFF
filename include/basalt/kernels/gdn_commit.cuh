@@ -95,14 +95,11 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
     float s[RPG];
-    if (l >= 1) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = __ldcs(base + r * row_stride);
-    } else {
-#pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
-    }
-#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    // Keep the recurrent state scalarized without replicating the entire step for wide windows.
+    constexpr int unroll_steps = MAXT > 16 ? 1 : MAXT;
+#pragma unroll unroll_steps
     for (int t = 0; t < MAXT; ++t) {
         if (t >= n) break;
         const float gt = __expf(smem.sg[buf][t]);

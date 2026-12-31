@@ -4,19 +4,21 @@
 //   2. `resolve_decode_io_budget`: NVFP4 full-RAM bypass, dual-GPU >8 GiB Strix Halo 4800 MB/s pacing, moderate
 //      <=8 GiB 6400 MB/s pacing, uncapped single-GPU, `--exp` overrides.
 //   3. `coalesce_ssd_extents`: ascending `(fd, off)` sort, contiguous merging, gap/fd/cap splitting.
-//   4. `DecodeSsdStager` real-file end-to-end test: double-buffered coalesced O_DIRECT wave reads, next-layer
-//      explicit prefetch (partial hits + unrouted span filtering), and early predictive prefetch (`arm_next_layer` ->
-//      `trigger_armed_prefetch` -> `prepare_layer` -> `wait_prefetch_done`), verifying bit-exact bytes and zero leaks.
+//   4. `DecodeSsdStager` real-file end-to-end test: the promotions' batched queue, double-buffered coalesced O_DIRECT waves
+//      across queue depths, blob sizes and stop, and the overlapped `stream` of a pressure restore (exact bytes, a bank
+//      never overwritten under its upload, short reads and failed uploads reported).
 //   5. `select_warm_candidates`: top-K softmax candidate ranking with GPU residency filtering & tie-breaking.
 //   6. SM 12.0a Wave 4 bit-exact 0-ULP CPU reference parity:
 //      - `kHcFp8CombineColumns = 8` (`block8<Mode::Parts>` at T=5..8, K=8 vs standalone combine + stream_encode)
 //      - `plan_128` 4-warp multi-group splitting (1,000 random + pathological cnt=9..16 collisions vs resident_plan_block).
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/models/qwen4exp/decode/deferred_mtp_ring.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/qwen4exp/decode/cpu_warm_policy.hpp"
 #include "models/qwen4exp/decode/decode_ssd_stager.hpp"
 #include "models/qwen4exp/prefill/io_budget_pacer.hpp"
+#include "models/qwen4exp/prefill/ssd_direct_reader.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -157,31 +159,36 @@ void test_decode_io_budget_policy() {
     const DecodeIoBudgetConfig dual = resolve_decode_io_budget(87040 * MiB, /*any_file=*/true);
     check(dual.active() && dual.rate_bytes_per_sec == kDecodeDualGpuSsdMbps * MB &&
               dual.burst_bytes == kDecodeDualGpuBurstMiB * MiB &&
-              dual.max_io_threads == kDecodeDualGpuIoThreads &&
-              dual.max_prefetch == kDecodeDualGpuMaxPrefetch,
-          "DecodeIoBudget: 87040 MiB dual-GPU engages 4800 MB/s, 16 MiB burst, 4 threads, 4 prefetch");
+              dual.max_io_threads == kDecodeDualGpuIoThreads,
+          "DecodeIoBudget: 87040 MiB dual-GPU engages 4800 MB/s, 16 MiB burst, 4 threads");
 
     // 3. Moderate reserve (`2 GiB <= 8 GiB`): 6400 MB/s, 24 MiB burst, 6 threads, 4 prefetch.
     const DecodeIoBudgetConfig mod = resolve_decode_io_budget(2 * GiB, /*any_file=*/true);
     check(mod.active() && mod.rate_bytes_per_sec == kDecodeModerateSsdMbps * MB &&
               mod.burst_bytes == kDecodeModerateBurstMiB * MiB &&
-              mod.max_io_threads == kDecodeModerateIoThreads &&
-              mod.max_prefetch == kDecodeModerateMaxPrefetch,
-          "DecodeIoBudget: 2 GiB reserve engages 6400 MB/s, 24 MiB burst, 6 threads, 4 prefetch");
+              mod.max_io_threads == kDecodeModerateIoThreads,
+          "DecodeIoBudget: 2 GiB reserve engages 6400 MB/s, 24 MiB burst, 6 threads");
 
     // 4. Uncapped single-GPU (`0`): unthrottled, 8 threads, 6 prefetch.
     const DecodeIoBudgetConfig uncap = resolve_decode_io_budget(0, /*any_file=*/true);
-    check(!uncap.active() && uncap.max_io_threads == kDecodeUncappedIoThreads &&
-              uncap.max_prefetch == kDecodeUncappedMaxPrefetch,
-          "DecodeIoBudget: ram_reserve=0 is unthrottled with 8 threads and 6 prefetch");
+    check(!uncap.active() && uncap.max_io_threads == kDecodeUncappedIoThreads,
+          "DecodeIoBudget: ram_reserve=0 is unthrottled with 8 threads");
 
     // 5. Explicit `--exp` overrides.
     const DecodeIoBudgetConfig off = resolve_decode_io_budget(87040 * MiB, true, /*flag_mbps=*/0.0);
-    const DecodeIoBudgetConfig custom = resolve_decode_io_budget(0, true, 3200.0, 12.0, 3, 2);
-    const DecodeIoBudgetConfig no_pre = resolve_decode_io_budget(87040 * MiB, true, -1.0, -1.0, -1, 0);
+    const DecodeIoBudgetConfig custom = resolve_decode_io_budget(0, true, 3200.0, 12.0, 3);
     check(!off.active() && custom.rate_bytes_per_sec == 3200 * MB && custom.burst_bytes == 12 * MiB &&
-              custom.max_io_threads == 3 && custom.max_prefetch == 2 && no_pre.max_prefetch == 0,
-          "DecodeIoBudget: explicit --exp overrides honored including prefetch=0 and mbps=0");
+              custom.max_io_threads == 3,
+          "DecodeIoBudget: explicit --exp overrides honored including mbps=0");
+
+    // 6. Returning slots read past the OS file cache beside reserved RAM, unless VRAM holds every expert.
+    const uint64_t reserve = basalt::platform::ram_reserve();
+    basalt::platform::set_ram_reserve(87040 * MiB);
+    const bool shared = basalt::core::refills_direct(false) && !basalt::core::refills_direct(true);
+    basalt::platform::set_ram_reserve(basalt::platform::kDefaultRamReserveBytes);
+    const bool alone = !basalt::core::refills_direct(false) && !basalt::core::refills_direct(true);
+    basalt::platform::set_ram_reserve(reserve);
+    check(shared && alone, "Slot refills: past the OS file cache only on an SSD tier beside reserved RAM");
 }
 
 void test_coalesce_ssd_extents() {
@@ -220,11 +227,10 @@ void test_coalesce_ssd_extents() {
 
 void test_decode_ssd_stager_end_to_end() {
     using basalt::core::DecodeSsdStager;
-    using basalt::core::NextLayerPredict;
     using basalt::core::SsdExpertReq;
 
     // Create a temporary binary file with 16 synthetic experts at an unaligned base offset (+512 bytes) to exercise
-    // O_DIRECT head/tail page alignment, coalescing, double-buffered waves, explicit prefetch, and predictive prefetch!
+    // O_DIRECT head/tail page alignment, coalescing, double-buffered waves and the overlapped stream.
     constexpr int kNumExperts = 16;
     constexpr size_t kBlobBytes = 65536;
     constexpr uint64_t kBaseOff = 512;   // deliberately unaligned!
@@ -311,9 +317,9 @@ void test_decode_ssd_stager_end_to_end() {
     DecodeSsdStager stager;
     check(!stager.configured(), "DecodeSsdStager E2E: allocates 0 bytes before first SSD miss");
 
-    basalt::prefill::DecodeIoBudgetConfig cfg = basalt::prefill::resolve_decode_io_budget(0, true, 0.0, -1.0, 4, 4);
+    basalt::prefill::DecodeIoBudgetConfig cfg = basalt::prefill::resolve_decode_io_budget(0, true, 0.0, -1.0, 4);
     check(stager.configure(kBlobBytes, cfg) && stager.configured(),
-          "DecodeSsdStager E2E: lazy configure allocates aligned wave + prefetch slabs");
+          "DecodeSsdStager E2E: lazy configure allocates aligned wave slabs");
 
     // 1. Double-buffered coalesced waves: bank 0 has contiguous {1, 2, 3} + gap {7}; bank 1 has {10, 11, 14, 15}.
     const SsdExpertReq w0_req[4] = {make_req(3), make_req(7), make_req(1), make_req(2)};
@@ -336,113 +342,127 @@ void test_decode_ssd_stager_end_to_end() {
     check(w1_exact && stager.coalesced_spans() >= 2,
           "DecodeSsdStager E2E: Wave 1 returns bit-exact bytes and coalesced adjacent extents");
 
-    // 2. Explicit next-layer prefetch (layer 5): prefetch {4, 5, 8, 12}, then layer 5 actually routes {5, 8, 9}.
-    const SsdExpertReq pre_reqs[4] = {make_req(12), make_req(5), make_req(4), make_req(8)};
-    stager.start_prefetch(5, pre_reqs, 4, kBlobBytes, cfg);
-    const int32_t needed_l5[3] = {5, 8, 9};
-    DecodeSsdStager::PreparedPrefetch prep;
-    stager.prepare_layer(5, needed_l5, 3, prep);
-    const uint8_t* pend_ptrs[DecodeSsdStager::kMaxPrefetchSlots] = {};
-    stager.wait_prefetch_done(prep, pend_ptrs);
-    bool pre_ok = (prep.n_ready + prep.n_pending == 2);
-    for (int i = 0; i < prep.n_ready; ++i) pre_ok &= verify_blob(prep.ready[i].expert, prep.ready[i].ptr);
-    for (int i = 0; i < prep.n_pending; ++i) pre_ok &= verify_blob(prep.pending[i].expert, pend_ptrs[i]);
-    check(pre_ok, "DecodeSsdStager E2E: explicit next-layer prefetch delivers bit-exact partial hits {5, 8}");
-
-    // 3. Early predictive next-layer prefetch (`arm_next_layer` -> `trigger_armed_prefetch` -> `prepare_layer`).
-    struct MockPredCtx {
-        int fd;
-        uint64_t base_off;
-        size_t blob_bytes;
-    } mctx{cleanup.fd, kBaseOff, kBlobBytes};
-
-    int32_t res0[kNumExperts];
-    for (int e = 0; e < kNumExperts; ++e) res0[e] = (e == 0 || e == 2) ? e : -1;   // 0 and 2 resident on GPU
-    NextLayerPredict pred;
-    pred.layer = 6;
-    pred.n_tok = 2;
-    pred.n_expert = kNumExperts;
-    pred.k = 6;   // top-6 includes GPU-resident {0, 2} plus SSD misses {14, 15, 6, 13}
-    pred.res0 = res0;
-    pred.score_ctx = &mctx;
-    pred.resolve_ctx = &mctx;
-    pred.score_slice = [](void*, int, int n_tok, const uint8_t*, int e0, int e1, float* logits,
-                          const std::atomic<bool>&) {
-        for (int t = 0; t < n_tok; ++t) {
-            for (int e = e0; e < e1; ++e) {
-                // Favor GPU-resident e=0,2 (must be filtered!) and SSD misses e=6, 13, 14, 15.
-                float v = 0.0f;
-                if (e == 0 || e == 2) v = 10.0f;
-                else if (e == 14) v = 9.0f;
-                else if (e == 15) v = 8.5f;
-                else if (e == 6) v = 8.0f;
-                else if (e == 13) v = 7.5f;
-                logits[(size_t) t * kNumExperts + e] = v;
-            }
-        }
-    };
-    pred.resolve_extent = [](void* ctx, int, int expert, SsdExpertReq& out) -> bool {
-        const auto* c = (const MockPredCtx*) ctx;
-        out = SsdExpertReq{expert, c->fd, c->base_off + (uint64_t) expert * c->blob_bytes, c->blob_bytes, nullptr};
-        return true;
-    };
-
-    const uint64_t spans_before = stager.prefetch_spans_read();
-    stager.arm_next_layer(pred);
-    check(stager.trigger_armed_prefetch() && stager.is_prefetching_layer(6),
-          "DecodeSsdStager E2E: trigger_armed_prefetch launches predictive router + O_DIRECT prefetch for layer 6");
-
-    // Wait for predictive router scoring + at least one O_DIRECT prefetch span to land before layer 6 arrives.
-    for (int spin = 0; spin < 200000 && stager.prefetch_spans_read() == spans_before; ++spin)
-        std::this_thread::yield();
-
-    const int32_t needed_l6[3] = {6, 14, 15};
-    DecodeSsdStager::PreparedPrefetch prep6;
-    stager.prepare_layer(6, needed_l6, 3, prep6);
-    const uint8_t* pend6[DecodeSsdStager::kMaxPrefetchSlots] = {};
-    stager.wait_prefetch_done(prep6, pend6);
-    bool pred_ok = (prep6.n_ready + prep6.n_pending) == 3;
-    for (int i = 0; i < prep6.n_ready; ++i) pred_ok &= verify_blob(prep6.ready[i].expert, prep6.ready[i].ptr);
-    for (int i = 0; i < prep6.n_pending; ++i) pred_ok &= verify_blob(prep6.pending[i].expert, pend6[i]);
-    check(pred_ok, "DecodeSsdStager E2E: predictive prefetch delivers all 3 bit-exact matched experts {6, 14, 15}");
-
-    // 4. Stale layer mismatch cancels cleanly without leaking state.
-    stager.start_prefetch(9, pre_reqs, 4, kBlobBytes, cfg);
-    DecodeSsdStager::PreparedPrefetch prep_miss;
-    stager.prepare_layer(10, needed_l6, 3, prep_miss);
-    check(prep_miss.n_ready == 0 && prep_miss.n_pending == 0 && !stager.has_active_prefetch(),
-          "DecodeSsdStager E2E: mismatched layer cancels stale prefetch cleanly");
-    stager.remember_hot(6, {14, 15});
-    const int32_t all[] = {0, 2, 6, 13, 14, 15};
-    for (int threads : {4, 1, 4}) {
+    // 2. The queue depth changes between waves: both banks stay exact, and a landed bank keeps its bytes while the other
+    //    one is read into.
+    const SsdExpertReq* waves[2] = {w0_req, w1_req};
+    for (int threads : {4, 1, 8, 4}) {
         cfg.max_io_threads = threads;
-        check(stager.configure(kBlobBytes, cfg), "worker depth can change between predictions");
-        const auto start = stager.prefetch_spans_read();
-        stager.arm_next_layer(pred);
-        stager.start_wave(0, w0_req, 4, true);
-        bool exact = stager.wait_wave(0, w0_out, w0_ptrs) == 4;
-        for (int i = 0; i < 4; ++i) exact &= verify_blob(w0_out[i].expert, w0_ptrs[i]);
-        check(exact, "demand finishes with the next router armed");
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (stager.prefetch_spans_read() < start + 2 && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::yield();
-        stager.prepare_layer(6, all, 6, prep6);
-        stager.wait_prefetch_done(prep6, pend6);
-        check(prep6.n_ready == 2 && !prep6.n_pending && prep6.ready[0].expert == 6 && prep6.ready[1].expert == 13,
-              "final wave predicts only cold non-GPU experts");
-        check(stager.detach_hits(), "rotate the prediction slab before reuse");
-        stager.start_prefetch(7, pre_reqs, 4, kBlobBytes, cfg);
-        stager.prepare_layer(7, needed_l5, 3, prep);
-        stager.wait_prefetch_done(prep, pend_ptrs);
-        check(prep6.n_ready == 2 && verify_blob(6, prep6.ready[0].ptr) && verify_blob(13, prep6.ready[1].ptr),
-              "the next prediction preserves hits under CPU matmul");
+        check(stager.configure(kBlobBytes, cfg) && stager.max_io_threads() == threads,
+              "DecodeSsdStager E2E: queue depth changes between waves");
+        for (int b = 0; b < 2; ++b) {
+            stager.start_wave(b, waves[b], 4);
+            SsdExpertReq out[4];
+            const uint8_t* ptrs[4] = {};
+            bool exact = stager.wait_wave(b, out, ptrs) == 4;
+            stager.start_wave(b ^ 1, waves[b ^ 1], 4);
+            for (int i = 0; i < 4; ++i) exact &= verify_blob(out[i].expert, ptrs[i]);
+            SsdExpertReq other[4];
+            const uint8_t* other_ptrs[4] = {};
+            exact &= stager.wait_wave(b ^ 1, other, other_ptrs) == 4;
+            for (int i = 0; i < 4; ++i) exact &= verify_blob(out[i].expert, ptrs[i]) && verify_blob(other[i].expert, other_ptrs[i]);
+            check(exact, "DecodeSsdStager E2E: a landed bank keeps its bytes while the other bank is read into");
+        }
     }
-    for (int i = 0; i < 32; ++i) {
-        stager.arm_next_layer(pred);
-        stager.start_wave(0, w0_req, 4, true);
-        stager.cancel_prefetch();
-        check(stager.wait_wave(0, w0_out, w0_ptrs) == 4 && verify_blob(w0_out[0].expert, w0_ptrs[0]) &&
-              !stager.has_active_prefetch(), "prediction cancellation drains the wave without dropping demand");
+
+    // 3. An expert the file cannot serve falls back to its host blob; the wave's other experts still land.
+    {
+        SsdExpertReq mixed[2] = {make_req(6), {9, -1, 0, kBlobBytes, truth.data() + kBaseOff + 9 * kBlobBytes}};
+        stager.start_wave(0, mixed, 2);
+        SsdExpertReq out[4];
+        const uint8_t* ptrs[4] = {};
+        const int n = stager.wait_wave(0, out, ptrs);
+        check(n == 2 && verify_blob(out[0].expert, ptrs[0]) && verify_blob(out[1].expert, ptrs[1]),
+              "DecodeSsdStager E2E: an unreadable extent resolves to its host blob");
+        stager.start_wave(0, mixed, 0);
+        check(stager.wait_wave(0, out, ptrs) == 0, "DecodeSsdStager E2E: an empty wave lands at once");
+    }
+
+    // 4. `stream`: every count of experts from none to three waves and a remainder, in random order; each is handed over
+    //    once with its own bytes, which hold until the upload returns.
+    uint32_t rng = 0x9e3779b9u;
+    for (int n = 0; n <= 16; ++n) {
+        std::vector<SsdExpertReq> reqs;
+        std::vector<int> order(kNumExperts);
+        for (int e = 0; e < kNumExperts; ++e) order[(size_t) e] = e;
+        for (int e = kNumExperts - 1; e > 0; --e) {
+            rng = rng * 1664525u + 1013904223u;
+            std::swap(order[(size_t) e], order[(size_t) ((rng >> 8) % (uint32_t) (e + 1))]);
+        }
+        for (int i = 0; i < n; ++i) reqs.push_back(make_req(order[(size_t) i]));
+        std::vector<int> seen(kNumExperts, 0);
+        bool exact = true;
+        const bool ok = stager.stream(reqs.data(), reqs.size(), [&](const SsdExpertReq* items, const uint8_t* const* blobs, int m) {
+            for (int pass = 0; pass < 3; ++pass)   // the next wave has time to land in the other bank
+                for (int i = 0; i < m; ++i) exact &= verify_blob(items[i].expert, blobs[i]);
+            for (int i = 0; i < m; ++i) ++seen[(size_t) items[i].expert];
+            return true;
+        });
+        for (int i = 0; i < kNumExperts; ++i) exact &= seen[(size_t) order[(size_t) i]] == (i < n ? 1 : 0);
+        check(ok && exact, "DecodeSsdStager stream: hands over every expert once with exact bytes");
+    }
+    for (size_t bad : {size_t{0}, size_t{3}, size_t{4}, size_t{9}}) {
+        std::vector<SsdExpertReq> reqs;
+        for (int e = 0; e < 10; ++e) reqs.push_back(make_req(e));
+        reqs[bad].off = truth.size();   // past the end of the file
+        int uploads = 0;
+        const bool ok = stager.stream(reqs.data(), reqs.size(), [&](const auto*, const auto*, int) { ++uploads; return true; });
+        check(!ok && uploads == (int) (bad / 4), "DecodeSsdStager stream: a short read ends it before that wave's upload");
+        reqs[bad] = make_req((int) bad);
+        uploads = 0;
+        check(!stager.stream(reqs.data(), reqs.size(), [&](const auto*, const auto*, int) { return ++uploads < 2; }) && uploads == 2,
+              "DecodeSsdStager stream: a failed upload ends it");
+        int landed = 0;
+        check(stager.stream(reqs.data(), reqs.size(), [&](const SsdExpertReq* items, const uint8_t* const* blobs, int m) {
+                  for (int i = 0; i < m; ++i) landed += verify_blob(items[i].expert, blobs[i]);
+                  return true;
+              }) && landed == 10,
+              "DecodeSsdStager stream: the retry after a failure lands every expert");
+    }
+
+    // 5. A larger blob grows the slabs between waves, a smaller one keeps them.
+    check(stager.configure(2 * kBlobBytes, cfg), "DecodeSsdStager E2E: a larger blob grows the slabs");
+    {
+        SsdExpertReq pair[2] = {{0, cleanup.fd, kBaseOff, 2 * kBlobBytes, nullptr},
+                                {4, cleanup.fd, kBaseOff + 4 * kBlobBytes, 2 * kBlobBytes, nullptr}};
+        stager.start_wave(1, pair, 2);
+        SsdExpertReq out[4];
+        const uint8_t* ptrs[4] = {};
+        bool exact = stager.wait_wave(1, out, ptrs) == 2;
+        for (int i = 0; i < 2; ++i)
+            exact &= verify_blob(out[i].expert, ptrs[i]) && verify_blob(out[i].expert + 1, ptrs[i] + kBlobBytes);
+        check(exact, "DecodeSsdStager E2E: the grown slabs hold the larger blobs exactly");
+    }
+    check(!stager.configure(0, cfg) && stager.configured() && stager.configure(kBlobBytes, cfg),
+          "DecodeSsdStager E2E: a refused blob size leaves the slabs usable");
+
+    // 6. The waves and the promotions share one token bucket.
+    {
+        const auto dual = basalt::prefill::resolve_decode_io_budget(87040ull << 20, true);
+        check(stager.configure(kBlobBytes, dual), "DecodeSsdStager E2E: switches to the shared-host budget");
+        const uint64_t before = stager.pacer().paced_bytes();
+        stager.start_wave(0, w1_req, 4);
+        stager.wait_wave(0, w1_out, w1_ptrs);
+        const uint64_t waved = stager.pacer().paced_bytes() - before;
+        auto* slab = (uint8_t*) basalt::platform::DirectFile::alloc_aligned(basalt::core::staged_buffer_bytes(kBlobBytes));
+        basalt::core::DecodeReadQueue::Read one{slab, make_req(5).off, kBlobBytes};
+        bool exact = false;
+        stager.promotions.run(cleanup.fd, &one, 1, dual, stager.pacer(), [](int) { return true; },
+                              [&](int, const uint8_t* data, bool) { exact = verify_blob(5, data); });
+        check(exact && waved >= 4 * kBlobBytes && stager.pacer().paced_bytes() - before - waved >= kBlobBytes,
+              "DecodeSsdStager E2E: waves and promotions draw on one token bucket");
+        basalt::platform::DirectFile::free_aligned(slab);
+    }
+
+    // 7. Stopping with a wave in flight joins the reader before the slabs go.
+    for (int i = 0; i < 8; ++i) {
+        const uint64_t reads = [&] {
+            DecodeSsdStager brief;
+            if (!brief.configure(kBlobBytes, cfg)) return uint64_t{0};
+            brief.start_wave(i & 1, w0_req, 4);
+            if (i >= 4) brief.wait_wave(i & 1, w0_out, w0_ptrs);
+            return brief.direct_reads() + brief.buffered_fallbacks();
+        }();
+        check(i < 4 ? reads <= 2 : reads == 2, "DecodeSsdStager E2E: stops cleanly with or without a wave in flight");
     }
 }
 
@@ -684,6 +704,181 @@ void test_wave4_kernel_bit_exact_references() {
         check(parity_ok,
               "Wave 4 kernel ref: 4-warp plan_128 matches resident_plan_block bit-for-bit across 1,000 random + cnt=9..16 collision cases");
     }
+
+    // 3. Unrolled ResidentTabs::held() parity across 0..4 residency tables.
+    {
+        int32_t t0[8] = {-1, 0, -1, -1, -1, -1, -1, -1};
+        int32_t t1[8] = {-1, -1, 1, -1, -1, -1, -1, -1};
+        int32_t t2[8] = {-1, -1, -1, 2, -1, -1, -1, -1};
+        int32_t t3[8] = {-1, -1, -1, -1, 3, -1, -1, -1};
+        basalt::kernels::ResidentTabs tabs{};
+        check(!tabs.held(0) && !tabs.held(1), "ResidentTabs: empty table holds no experts");
+        tabs.add(t0);
+        tabs.add(t1);
+        tabs.add(t2);
+        tabs.add(t3);
+        check(!tabs.held(0) && tabs.held(1) && tabs.held(2) && tabs.held(3) && tabs.held(4) && !tabs.held(5),
+              "ResidentTabs: unrolled 4-table held() matches exact residency membership");
+    }
+}
+
+void test_wave7_prefill_direct_reader_and_ordered_queue() {
+    using basalt::core::DecodeReadQueue;
+    using basalt::core::kStageAlign;
+    using basalt::platform::DirectFile;
+    using basalt::prefill::IoBudgetPacer;
+    using basalt::prefill::detail::order_jobs_by_lba;
+    using basalt::prefill::detail::PrefillDirectReader;
+
+    struct FakeJob {
+        const uint8_t* src = nullptr;
+        size_t bytes = 0;
+        int fd = -1;
+        uint64_t off = 0;
+    };
+
+    constexpr size_t kBlob = 65536;
+    constexpr uint64_t kOffA = 512;
+    constexpr uint64_t kOffB = 4095;
+    const std::filesystem::path pA = std::filesystem::temp_directory_path() / "basalt_w7_prefill_a.bin";
+    const std::filesystem::path pB = std::filesystem::temp_directory_path() / "basalt_w7_prefill_b.bin";
+    struct Cleanup {
+        std::filesystem::path a, b;
+        int fda = -1, fdb = -1;
+        ~Cleanup() {
+            if (fda >= 0) basalt::platform::close_fd(fda);
+            if (fdb >= 0) basalt::platform::close_fd(fdb);
+            std::error_code ec;
+            std::filesystem::remove(a, ec);
+            std::filesystem::remove(b, ec);
+        }
+    } cl{pA, pB, -1, -1};
+
+    std::vector<uint8_t> dataA(kOffA + 8 * kBlob + 333, 0x5A);
+    std::vector<uint8_t> dataB(kOffB + 4 * kBlob, 0xC3);
+    std::vector<uint8_t> ramBlob(kBlob, 0x99);
+    for (size_t i = 0; i < dataA.size(); ++i) dataA[i] = (uint8_t) ((i * 29u + (i >> 9) * 17u) & 0xFFu);
+    for (size_t i = 0; i < dataB.size(); ++i) dataB[i] = (uint8_t) ((i * 53u + (i >> 8) * 11u + 7u) & 0xFFu);
+    for (size_t i = 0; i < ramBlob.size(); ++i) ramBlob[i] = (uint8_t) ((i * 7u + 3u) & 0xFFu);
+    {
+        std::ofstream fa(pA, std::ios::binary | std::ios::trunc);
+        fa.write(reinterpret_cast<const char*>(dataA.data()), (std::streamsize) dataA.size());
+        std::ofstream fb(pB, std::ios::binary | std::ios::trunc);
+        fb.write(reinterpret_cast<const char*>(dataB.data()), (std::streamsize) dataB.size());
+        check(fa.good() && fb.good(), "W7 PrefillDirectReader: wrote synthetic unaligned multi-shard files");
+    }
+    cl.fda = basalt::platform::open_fd_utf8(pA.string());
+    cl.fdb = basalt::platform::open_fd_utf8(pB.string());
+    check(cl.fda >= 0 && cl.fdb >= 0, "W7 PrefillDirectReader: opened both backing descriptors");
+    if (cl.fda < 0 || cl.fdb < 0) return;
+
+    // 1. DecodeReadQueue::run_ordered: mixed multi-fd out-of-order LBAs restore exact owners.
+    {
+        const size_t stride = basalt::core::staged_buffer_bytes(kBlob);
+        auto* slab = (uint8_t*) DirectFile::alloc_aligned(6 * stride);
+        check(slab != nullptr, "W7 DecodeReadQueue::run_ordered: allocates aligned slab");
+        if (slab != nullptr) {
+            DecodeReadQueue q;
+            IoBudgetPacer pacer;
+            const auto cfg = basalt::prefill::resolve_decode_io_budget(0, true);
+            DecodeReadQueue::Slot slots[6] = {
+                {cl.fdb, {slab + 0 * stride, kOffB + 3 * kBlob, kBlob}, 10},
+                {cl.fda, {slab + 1 * stride, kOffA + 5 * kBlob, kBlob}, 20},
+                {cl.fda, {slab + 2 * stride, kOffA + 1 * kBlob, kBlob}, 30},
+                {cl.fdb, {slab + 3 * stride, kOffB + 0 * kBlob, kBlob}, 40},
+                {cl.fda, {slab + 4 * stride, kOffA + 3 * kBlob, kBlob}, 50},
+                {cl.fdb, {slab + 5 * stride, kOffB + 2 * kBlob, kBlob}, 60},
+            };
+            const uint8_t* expect[61]{};
+            expect[10] = dataB.data() + kOffB + 3 * kBlob;
+            expect[20] = dataA.data() + kOffA + 5 * kBlob;
+            expect[30] = dataA.data() + kOffA + 1 * kBlob;
+            expect[40] = dataB.data() + kOffB + 0 * kBlob;
+            expect[50] = dataA.data() + kOffA + 3 * kBlob;
+            expect[60] = dataB.data() + kOffB + 2 * kBlob;
+            int exact_hits = 0;
+            q.run_ordered(slots, 6, cfg, pacer, [&](int owner, const uint8_t* ptr) {
+                if (owner >= 0 && owner <= 60 && expect[owner] != nullptr && ptr != nullptr &&
+                    std::memcmp(ptr, expect[owner], kBlob) == 0)
+                    ++exact_hits;
+            });
+            check(exact_hits == 6, "W7 DecodeReadQueue::run_ordered: sorts mixed-fd LBAs and delivers exact owners");
+            DirectFile::free_aligned(slab);
+        }
+    }
+
+    // 2. order_jobs_by_lba + PrefillDirectReader sliding-window multi-fd + burst cap + early abort drain.
+    std::vector<FakeJob> raw;
+    for (int i = 7; i >= 0; --i) raw.push_back(FakeJob{nullptr, kBlob, cl.fda, kOffA + (uint64_t) i * kBlob});
+    raw.push_back(FakeJob{ramBlob.data(), kBlob, -1, 0});
+    for (int i = 3; i >= 0; --i) raw.push_back(FakeJob{nullptr, kBlob, cl.fdb, kOffB + (uint64_t) i * kBlob});
+    raw.push_back(FakeJob{ramBlob.data(), kBlob, -1, 0});
+
+    const std::vector<size_t> ord = order_jobs_by_lba(raw.data(), raw.size());
+    std::vector<FakeJob> jobs;
+    jobs.reserve(raw.size());
+    for (size_t idx : ord) jobs.push_back(raw[idx]);
+    bool lba_sorted = (jobs.size() == 14 && jobs[12].fd == -1 && jobs[13].fd == -1);
+    for (size_t i = 1; i < 12; ++i) {
+        if (jobs[i - 1].fd > jobs[i].fd || (jobs[i - 1].fd == jobs[i].fd && jobs[i - 1].off > jobs[i].off))
+            lba_sorted = false;
+    }
+    check(lba_sorted, "W7 order_jobs_by_lba: orders file jobs by ascending (fd, off) and preserves non-file tail");
+
+    constexpr int kRing = 4;
+    const size_t slot_bytes = kBlob + 3 * kStageAlign;
+    std::vector<std::vector<uint8_t>> ring_bufs((size_t) kRing, std::vector<uint8_t>(slot_bytes, 0));
+    std::vector<int> slot_owner((size_t) kRing, -1);
+    int published_count = 0;
+    bool all_exact = true;
+
+    IoBudgetPacer pacer;
+    const auto io_cfg = basalt::prefill::resolve_io_budget(87040ull << 20, /*any_file=*/true);
+    pacer.configure(io_cfg);
+    std::atomic<bool> abort_flag{false};
+    PrefillDirectReader reader;
+    const auto st = reader.run(
+        jobs.data(), (int) jobs.size(), /*max_inflight=*/4, pacer, abort_flag,
+        [&](int j, bool block) -> uint8_t* {
+            const int b = j % kRing;
+            if (slot_owner[(size_t) b] != -1) {
+                if (!block) return nullptr;
+                slot_owner[(size_t) b] = -1;
+            }
+            slot_owner[(size_t) b] = j;
+            return ring_bufs[(size_t) b].data();
+        },
+        [&](int j, const uint8_t* data) {
+            const int b = j % kRing;
+            const FakeJob& jb = jobs[(size_t) j];
+            const uint8_t* truth = (jb.fd == cl.fda) ? (dataA.data() + jb.off)
+                                 : (jb.fd == cl.fdb) ? (dataB.data() + jb.off)
+                                                     : ramBlob.data();
+            if (data == nullptr || std::memcmp(data, truth, jb.bytes) != 0) all_exact = false;
+            slot_owner[(size_t) b] = -1;
+            ++published_count;
+        },
+        [&](int j, uint8_t* dst) -> const uint8_t* {
+            const FakeJob& jb = jobs[(size_t) j];
+            if (jb.src != nullptr) std::memcpy(dst, jb.src, jb.bytes);
+            return dst;
+        },
+        /*max_burst_bytes=*/160 * 1024);   // cap each batch to <= 2 blobs (~140 KiB <= 160 KiB)
+
+    check(all_exact && published_count == 14 && st.direct_reads == 12 && st.fallback_reads == 2 &&
+              st.batches_submitted >= 6 && reader.open_files() == 2 && pacer.paced_ops() >= 6,
+          "W7 PrefillDirectReader E2E: multi-fd unaligned sliding-window + burst cap + RAM mix 100% bit-exact");
+
+    std::atomic<bool> early_abort{false};
+    int abort_pub = 0;
+    (void) reader.run(
+        jobs.data(), 12, /*max_inflight=*/4, pacer, early_abort,
+        [&](int j, bool) -> uint8_t* { return ring_bufs[(size_t) (j % kRing)].data(); },
+        [&](int, const uint8_t*) {
+            if (++abort_pub >= 2) early_abort.store(true, std::memory_order_release);
+        },
+        [&](int, uint8_t* dst) -> const uint8_t* { return dst; });
+    check(abort_pub >= 2 && abort_pub < 12, "W7 PrefillDirectReader: early abort drains in-flight reads cleanly");
 }
 
 }  // namespace
@@ -695,6 +890,7 @@ int main() {
     test_decode_ssd_stager_end_to_end();
     test_select_warm_candidates();
     test_wave4_kernel_bit_exact_references();
+    test_wave7_prefill_direct_reader_and_ordered_queue();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

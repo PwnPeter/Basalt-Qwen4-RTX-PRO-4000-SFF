@@ -22,7 +22,8 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
 }
 
 template <int MAXT>
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnCommitLayers a, int conv_blocks) {
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(const __grid_constant__ GdnCommitLayers a,
+                                                                         int conv_blocks) {
     const int n = min(*a.n_keep, MAXT);
     if (n <= 0) return;
     commit_layers_body<MAXT>(a, n, conv_blocks);

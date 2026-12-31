@@ -6,8 +6,9 @@
 // expert source, a resident and a streamed KV, the ring depths, and BF16 or 8-bit hyper-connection matrices;
 // `layout_fits` also fails when the hc read that sums the MoE combine writes over the combine's inputs.  The expert
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
-// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
-// CUDA device for the MMQ plan (exit 77 without).
+// (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1), fused (Q4_K / IQ4_NL: every layer on the fused kernels), mxfp8 (every
+// layer MXFP8: no MMQ or FP16 rows), mx8mix (MXFP8 and K-quant layers) and q2 (no native layout, as in the IQ and Q2_0
+// packs).  Needs a CUDA device for the MMQ plan (exit 77 without).
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -28,7 +29,7 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20, kMxfp8 = 46;
 
 bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
@@ -40,6 +41,8 @@ bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+        if (mode == "mxfp8" || (mode == "mx8mix" && l % 2 == 0)) gt = dt = kMxfp8;
+        if (mode == "mx8mix" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
         cpu::NativeFmt f;
         if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
@@ -77,8 +80,9 @@ int main(int argc, char** argv) {
         ss.qsa_states = &qs;
         for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
             Prefill::set_stream_all_min(stream_min);
-            for (int ring : {9, 40, 256, 384}) {
-                Prefill::set_ring_depth(ring);
+            for (int ring : {9, 40, 256, 384, 0}) {   // 0: the ring of a stream off the drive
+                Prefill::set_ring_depth(ring > 0 ? ring : 384);
+                Prefill::set_drive_fed(ring == 0);
                 uint64_t prev_need = 0;
                 for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
                     const uint64_t need = Prefill::bytes_needed(g, ss, T);
@@ -105,6 +109,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        Prefill::set_drive_fed(false);
         if (mode == "nvfp4") {
             Prefill::set_ring_depth(384);
             Prefill::set_stream_all_min(1024);
@@ -145,6 +150,43 @@ int main(int argc, char** argv) {
         }
         Prefill::set_adapted_experts(false);
         ss.qsa_states = nullptr;
+    }
+    {   // a stream off the drive borrows the staged walk's slots at every chunk; one from RAM keeps its deep ring
+        using namespace basalt::prefill::detail;
+        Prefill::set_ring_depth(384);
+        Prefill::set_stream_all_min(2048);
+        for (int64_t T : {2048, 16384, 65536}) {
+            const int64_t ram = Prefill::ring_slots_for(T);
+            Prefill::set_drive_fed(true);
+            const int64_t drive = Prefill::ring_slots_for(T);
+            Prefill::set_drive_fed(false);
+            ++cases;
+            if (drive != STAGE + 2 * kAheadSlots || ram < kPrefillRing || Prefill::ring_slots_for(T) != ram) {
+                ++fails;
+                std::printf("  FAIL layout=%s T=%lld: a %lld-slot ring off the drive, %lld from RAM\n", mode.c_str(),
+                            (long long) T, (long long) drive, (long long) ram);
+            }
+        }
+    }
+    {   // a pack of MXFP8 layers alone never runs MMQ or an FP16 product; FP32 hidden rows only an adapter on its experts reads
+        using namespace basalt::prefill::detail;
+        const int64_t T = 16384;
+        const uint64_t rows = (uint64_t) T * 10, hidden = rows * 640 * 4;
+        Prefill::set_ring_depth(256);
+        Prefill::set_stream_all_min(2048);
+        const auto moe = [&](bool adapted) {
+            Prefill::set_adapted_experts(adapted);
+            return moe_set_bytes((size_t) T, g.n_expert, fused_layout((size_t) T, true), fp4_fused_layout((size_t) T, true));
+        };
+        const uint64_t plain = moe(false), adapted = moe(true);
+        Prefill::set_adapted_experts(false);
+        ++cases;
+        if ((mode == "mxfp8" && (plain >= rows * 2560 * 4 + 2 * hidden || adapted < plain + hidden)) ||
+            (mode == "mx8mix" && plain < rows * 2560 * 4 + 3 * hidden)) {
+            ++fails;
+            std::printf("  FAIL layout=%s: the MoE half holds %llu bytes, %llu with adapted experts\n", mode.c_str(),
+                        (unsigned long long) plain, (unsigned long long) adapted);
+        }
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,
                 (unsigned long long) (worst_headroom == ~0ull ? 0 : worst_headroom));

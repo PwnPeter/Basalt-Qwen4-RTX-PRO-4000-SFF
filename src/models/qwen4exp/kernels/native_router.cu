@@ -612,8 +612,8 @@ __global__ void route_plan_few(const float* __restrict__ logits, int32_t* __rest
 // `boost`. One warp a token.  `logits` (the router kernel's output) is not __restrict__: nvcc may hoist a restrict
 // const pointer's loads (ld.global.nc) above pdl_wait.
 __launch_bounds__(32, 1)
-__global__ void route_prior(const float* logits, ResidentTabs held, float boost, int32_t* __restrict__ ids,
-                            float* __restrict__ weights, unsigned long long* counts) {
+__global__ void route_prior(const float* logits, const __grid_constant__ ResidentTabs held, float boost,
+                            int32_t* __restrict__ ids, float* __restrict__ weights, unsigned long long* counts) {
     pdl_wait();
     logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
     const int lane = threadIdx.x;
@@ -681,7 +681,10 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
             if (other > best || (other == best && other_id < expert)) { best = other; prob = other_prob; expert = other_id; in = other_in; }
         }
         if ((expert & 31) == lane) {
-            score[expert / 32] = -INFINITY;
+            const int blk = expert >> 5;
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == blk) score[i] = -INFINITY;
             ids[rank] = expert;
             selected_sum += prob;
         }

@@ -44,7 +44,7 @@ struct GroupArgs {
     int64_t tail_off;                                // in uint4; with tail_dst, the blob's 16-byte scale tail
     uint4* tail_dst;                                 // ... to tail_dst[q] (nullptr: none)
 };
-__global__ void copy16_group_kernel(GroupArgs ga, int first, int64_t na, int64_t nb, int64_t nc,
+__global__ void copy16_group_kernel(const __grid_constant__ GroupArgs ga, int first, int64_t na, int64_t nb, int64_t nc,
                                     uint4* __restrict__ gu_dst, uint4* __restrict__ d_dst) {
     const int q = first + (int) blockIdx.y;
     const uint4* src = (const uint4*) ga.blob[q];
@@ -411,8 +411,8 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
 struct PointArgs {
     const uint8_t* blob[kGatherGroupMax];
 };
-__global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
-                                   size_t tail_off, uint8_t* tail_dst) {
+__global__ void point_group_kernel(const __grid_constant__ PointArgs pa, int first, int n, size_t up_off, size_t down_off,
+                                   const void** ptrs, size_t tail_off, uint8_t* tail_dst) {
     const int q = first + (int) threadIdx.x;
     if (q >= n) return;
     const uint8_t* b = pa.blob[q];

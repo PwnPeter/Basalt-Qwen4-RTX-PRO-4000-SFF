@@ -59,7 +59,7 @@ struct Storage {
 // The exact radix select of the K largest of `count` unique keys (zero: no key), stored by store(rank, key) in no
 // particular rank order (NInfer's select_top512, K a parameter).
 template <int Items, class Store>
-__device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
+__device__ __forceinline__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
     constexpr int Bits = 8, Bins = 256, Copies = 4;
     const int tid = threadIdx.x;
     if (count <= K) {
@@ -76,7 +76,9 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     if (tid == 0) {
         uint64_t a = 0;
-        for (int j = 0; j < Items && !a; ++j) a = keys[j];
+#pragma unroll
+        for (int j = 0; j < Items; ++j)
+            if (!a) a = keys[j];
         s.anchor = a;
     }
     __syncthreads();
@@ -159,10 +161,18 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 // ranks most partitions at once; a boundary bin of up to 128 keys is ranked by pairwise comparison, a wider one takes
 // the exact select.
 template <int Items, class Store>
-__device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
+__device__ __forceinline__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
     static_assert(Items <= 16);
     if (count <= K) {
-        select_topk(keys, count, K, s, store);
+        int kept = 0;
+#pragma unroll
+        for (int j = 0; j < Items; ++j) kept += keys[j] != 0;
+        int rank;
+        Scan(s.temp.scan).ExclusiveSum(kept, rank);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < Items; ++j)
+            if (keys[j]) store(rank++, keys[j]);
         return;
     }
     const int tid = threadIdx.x, lane = tid % 32;
@@ -335,7 +345,7 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
 #pragma unroll
     for (int j = 0; j < PITEMS; ++j) {
         const int i = j * PT + tid;
-        keys[j] = i < count ? block_key(__ldg(sc + i), first + i) : 0ull;
+        keys[j] = i < count ? block_key(sc[i], first + i) : 0ull;
     }
     if (q.n_bid <= PART) {
         select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });

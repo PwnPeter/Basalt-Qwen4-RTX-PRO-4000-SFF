@@ -14,6 +14,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -51,14 +52,15 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
                                                                 const int32_t* __restrict__ grp_start,
                                                                 const int32_t* __restrict__ n_groups,
                                                                 const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                const block_q8_1* __restrict__ hq,
+                                                                const __grid_constant__ NativeExpertLayout L,
                                                                 float* __restrict__ out) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     constexpr bool PRE = DEP && TD == 20;
     // PRE: this thread's weight words for the block's first group are loaded before the wait (the weights do not
     // depend on the previous kernel), so the first entry batch starts with them in registers
-    typename Split<TD>::W pre[5];
+    [[maybe_unused]] std::conditional_t<PRE, typename Split<TD>::W, uint8_t> pre[PRE ? 5 : 1];
     bool pre_ok = false;
     if constexpr (DEP && PRE && TD == 20) {
         if (L.n_ff == 640) {
@@ -312,7 +314,8 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_dst,
-                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                               const block_q8_1* __restrict__ hq,
+                                                               const __grid_constant__ NativeExpertLayout L,
                                                                float* __restrict__ out) {
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;

@@ -34,6 +34,7 @@ public:
     static constexpr float kMaxBonusDualGpu = 6.5f;
     static constexpr size_t kModerateMaxSsdSwaps = 8;
     static constexpr size_t kDualGpuMaxSsdSwaps = 4;
+    static constexpr size_t kMaxDirectSwaps = 32;   ///< experts an SSD reads well within one window
 
     void configure(size_t total_experts, uint64_t ram_reserve_bytes) {
         sticky_heat_.assign(total_experts, 0.0f);
@@ -110,6 +111,22 @@ public:
     size_t effective_ssd_swap_cap(size_t cap, bool ssd_active) const {
         if (!ssd_active || max_ssd_swaps_ == 0 || cap == 0) return cap;
         return std::min(cap, max_ssd_swaps_);
+    }
+
+    /// A round's share of the swaps, and all it may take. Under `ram_reserve > 0` (`max_ssd_swaps_ > 0`), the SSD cap
+    /// strictly bounds BOTH base and saturated rounds so dual-GPU SSD decode never overheats the NVMe or floods the bus.
+    struct SwapBudget { size_t base, cap; };
+    SwapBudget swap_budget(size_t swaps, size_t boost, bool saturated, bool ssd_active) const {
+        const size_t raw_cap = saturated ? swaps * boost : swaps;
+        const size_t cap = effective_ssd_swap_cap(raw_cap, ssd_active);
+        const size_t base = std::min(swaps, cap);
+        return {base, cap};
+    }
+
+    /// Back-to-back direct rounds are enabled only on unconstrained single-GPU hosts (`ram_reserve == 0`); under
+    /// `--ram-reserve-mib > 0` (dual-GPU SSD offload), keep the gentle 3-stage cadence to prevent NVMe thermal throttling.
+    bool direct_round(bool ssd_active, size_t swaps, bool exchanges) const {
+        return ssd_active && max_ssd_swaps_ == 0 && !exchanges && swaps <= kMaxDirectSwaps;
     }
 
     std::span<const float> sticky_heat() const { return sticky_heat_; }

@@ -211,7 +211,7 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     if (!drive.d.ssd_stager) drive.d.ssd_stager = std::make_shared<basalt::core::DecodeSsdStager>();
-    ver.set_cpu_warm(drive.d.pool, drive.d.src, drive.d.ssd_stager);
+    ver.set_cpu_warm(drive.d.pool, drive.d.src);
     // Borrow wider rows for repeating-series verification (multi-slot MTP, or single-card DFlash-2 / DMTP).
     // Ordinary windows and drafter buffers remain at --spec.
     using basalt::program::GpuMode;

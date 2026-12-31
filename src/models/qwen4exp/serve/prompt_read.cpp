@@ -80,7 +80,7 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    return p.cache->refill_queued(*rt_.srcp, p.lent, e);
+    return rt_.refill_slots(*p.cache, p.lent, e);
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
@@ -136,6 +136,19 @@ bool PromptRead::refill(std::string& e) {
     if (n_parts > 0) rt_.res_upload();
     ov_copied = false;
     return true;
+}
+
+// The loan of a request decoded alone comes back as the SSD experts its prompt routed to. One blob size lets any of them
+// take any slot.
+void Engine::aim_loan(PfPart& p, const std::vector<uint32_t>& hist) {
+    if (hist.empty() || p.lent.empty() || slots_running_ > 1 || !loan_part_complete_ || !xq_across || p.cache != &xcache ||
+        !stages.empty() || tp.active || peer.valid() || !xpeers.empty() || o.adapt_swaps <= 0 || o.diag_fixed_experts)
+        return;
+    refresh_file_tier_flags(host_res);
+    const size_t aimed = aim_loan_return(p.lent, hist, prof_rank, host_res, file_tier_flags_);
+    if (aimed > 0)
+        basalt::log::info("basalt batch", "prompt loan: %zu of %zu slots come back with SSD experts the prompt routed to",
+                          aimed, p.lent.size());
 }
 
 bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
@@ -310,7 +323,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
 }
 
 PromptHead Engine::prompt_head(bool beside) const {
-    if (beside || !stages.empty() || !o.prefill_auto_fit) return PromptHead::None;
+    // off the drive every chunk costs a pass over the file's experts, a head chunk's too
+    if (beside || !stages.empty() || !o.prefill_auto_fit || drive_fed_) return PromptHead::None;
     const bool overlap_ple = !o.reproducible && shape_index() == kA3bShape &&
         ss.ple.ready() && ss.ple.table && ss.ple.table->mode() == basalt::kernels::PleIo::Direct &&
         xcache.slots() < g.n_layers * g.n_expert && src.complement_ready() && !pf_parts.empty() &&
@@ -951,6 +965,7 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
             }
         }
     }
+    if (rt_.pf_parts.size() == 1) rt_.aim_loan(rt_.pf_parts[0], hist);
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // Defer freeing p.own to round_begin() while an async final-chunk dflash2 commit runs on own_ so TTFT never stalls.

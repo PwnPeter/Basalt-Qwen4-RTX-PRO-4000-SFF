@@ -87,7 +87,7 @@ int decode(Context& context) {
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
         vh.n_slots = xcache.slots();
         if (!drive.d.ssd_stager) drive.d.ssd_stager = std::make_shared<basalt::core::DecodeSsdStager>();
-        ver.set_cpu_warm(drive.d.pool, drive.d.src, drive.d.ssd_stager);
+        ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {

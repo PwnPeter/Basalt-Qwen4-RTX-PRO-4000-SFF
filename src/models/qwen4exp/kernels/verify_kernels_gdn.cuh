@@ -404,8 +404,8 @@ __global__ void gdn_commit_begin_kernel(CommitCtl* ctl, const int32_t* __restric
 }
 
 template <int MAXT>
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommitLayers a, int conv_blocks,
-                                                                       CommitCtl* ctl) {
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(const __grid_constant__ GdnCommitLayers a,
+                                                                       int conv_blocks, CommitCtl* ctl) {
     const uint32_t e = ctl->w[kCtlWords * 8];
     const int set = (int) (e & 1u);
     if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0) st_release(ctl_word(ctl, set, 3), e);
@@ -417,7 +417,8 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_dyn_kernel(GdnCommi
 // kernel has not and returns once every item of the epoch is done and its indexer and PLE commits have completed; the
 // epoch is then marked finished.  The host has seen the epoch's begin kernel run before it launches the window.
 template <int MAXT>
-__global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
+__global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(const __grid_constant__ GdnCommitLayers a,
+                                                                     int conv_blocks, CommitCtl* ctl,
                                                                      unsigned long long* abort) {
     __shared__ uint32_t s_e, s_f;
     if (threadIdx.x == 0 && threadIdx.y == 0) {
@@ -448,9 +449,10 @@ constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
 constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
 template <int MAXT>
-__global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
-                                                                  int must_layers, const uint32_t* stop,
-                                                                  uint32_t stop_value, GdnLazyPf pf) {
+__global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(const __grid_constant__ GdnCommitLayers a,
+                                                                  int conv_blocks, CommitCtl* ctl, int must_layers,
+                                                                  const uint32_t* stop, uint32_t stop_value,
+                                                                  const __grid_constant__ GdnLazyPf pf) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
     const int must = per_layer * must_layers;
     uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
@@ -541,7 +543,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
-    GdnCommitLayers a;
+    SegRow row{};
     CommitPre p;
 };
 
@@ -572,15 +574,18 @@ __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per
 template <int MAXT>
 __device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it,
                                                 CommitSmem<MAXT>& smem, int buf) {
-    const SegRow row = s.rows[it.r];
-    it.a = seg_commit_args(s, row);
-    it.n = min(row.n_keep, MAXT);
+    it.row = s.rows[it.r];
+    it.n = min(it.row.n_keep, MAXT);
     it.state = it.i % per_layer < per_state;
-    if (it.state) commit_pre_load(it.a, per_layer, it.n, it.i, it.p, smem, buf);
+    if (it.state) {
+        const GdnCommitLayers a = seg_commit_args(s, it.row);
+        commit_pre_load(a, per_layer, it.n, it.i, it.p, smem, buf);
+    }
 }
 
 template <int MAXT>
-__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(const __grid_constant__ GdnCommitSeg s,
+                                                                        int conv_blocks) {
     const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
     __shared__ CommitSmem<MAXT> smem;
     SegCommitItem cur, nxt;
@@ -595,12 +600,13 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
         nxt.i = cur.i + (int) gridDim.x;
         seg_commit_settle(s, per_state, per_layer, per_row, nxt.r, nxt.i);
         if (nxt.r < s.n_rows) seg_commit_load(s, per_layer, per_state, nxt, smem, buf ^ 1);
+        const GdnCommitLayers a = seg_commit_args(s, cur.row);
         if (cur.state) {
-            commit_pre_run(cur.a, per_layer, cur.n, cur.i, cur.p, smem, buf);
+            commit_pre_run(a, per_layer, cur.n, cur.i, cur.p, smem, buf);
         } else {
             const int l = cur.i / per_layer, j = cur.i - l * per_layer;
-            gdn_conv_commit_n(cur.a.state + (size_t) l * cur.a.state_stride + (size_t) S * cur.a.h_v * S,
-                              cur.a.qkv + (size_t) l * cur.a.h_stride, cur.a.C, cur.n,
+            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+                              a.qkv + (size_t) l * a.h_stride, a.C, cur.n,
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
         __syncthreads();

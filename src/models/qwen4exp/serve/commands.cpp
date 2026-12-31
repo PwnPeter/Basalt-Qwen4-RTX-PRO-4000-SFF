@@ -199,12 +199,9 @@ Engine::~Engine() {
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
-        for (int s = 0; s < kXqSsdSlots; ++s) {
-            if (xq_ssd_ev_[s] != nullptr) { cudaEventDestroy(xq_ssd_ev_[s]); xq_ssd_ev_[s] = nullptr; }
-            if (xq_ssd_buf_[s] != nullptr) { cudaFreeHost(xq_ssd_buf_[s]); xq_ssd_buf_[s] = nullptr; }
-        }
-        xq_ssd_buf_bytes_ = 0;
-        xq_ssd_directs_.clear();
+        for (cudaEvent_t& ev : xq_ring_ev_)
+            if (ev != nullptr) { cudaEventDestroy(ev); ev = nullptr; }
+        if (xq_ring_ != nullptr) { cudaFreeHost(xq_ring_); xq_ring_ = nullptr; xq_ring_slot_ = 0; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);

@@ -304,15 +304,21 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 // with native_swiglu_quantize_q8_1_kernel's arithmetic (a warp a block), so its q8_1 has that kernel's bits
 template<int NC, bool SW = false>
 // x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
-__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
-                                                                const float* up) {
+__global__ void __launch_bounds__(128) native_i8row_gemv_kernel(const __grid_constant__ I8Mats m, const Q81Block* x, int n_in,
+                                                                const float* gate, const float* up) {
     extern __shared__ Q81Block i8row_xs[];
-    const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
-    const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
-    const int n_out = m.n_out[k], nb = n_in / 32, steps = n_in / 512;
+    const int bx = int(blockIdx.x);
+    const bool is0 = bx < m.end[0], is1 = !is0 && bx < m.end[1];
+    const int base_bx = is0 ? 0 : (is1 ? m.end[0] : m.end[1]);
+    const int n_out = is0 ? m.n_out[0] : (is1 ? m.n_out[1] : m.n_out[2]);
+    const int8_t* const mw = is0 ? m.w[0] : (is1 ? m.w[1] : m.w[2]);
+    const float* const ms = is0 ? m.s[0] : (is1 ? m.s[1] : m.s[2]);
+    float* const my = is0 ? m.y[0] : (is1 ? m.y[1] : m.y[2]);
+    const int lane = threadIdx.x & 31, row = (bx - base_bx) * 4 + int(threadIdx.x >> 5);
+    const int nb = n_in / 32, steps = n_in / 512;
     const bool valid = row < n_out;
     const int r = valid ? row : n_out - 1;
-    const uint8_t* wr = reinterpret_cast<const uint8_t*>(m.w[k] + (size_t) r * n_in) + 16 * lane;
+    const uint8_t* wr = reinterpret_cast<const uint8_t*>(mw + (size_t) r * n_in) + 16 * lane;
     const int b = lane >> 1, h = lane & 1, src = 2 * (lane & 3);
     float acc[NC];
 #pragma unroll
@@ -377,12 +383,12 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
             }
         }
     }
-    const float sc = valid ? __ldg(m.s[k] + row) : 0.0f;
+    const float sc = valid ? __ldg(ms + row) : 0.0f;
 #pragma unroll
     for (int c = 0; c < NC; ++c) {   // lane i holds chain i: (c0 + c1) + (c2 + c3)
         const float s01 = __fadd_rn(acc[c], __shfl_down_sync(0xffffffffu, acc[c], 1));
         const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
-        if (valid && lane == 0) m.y[k][(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
+        if (valid && lane == 0) my[(size_t) c * n_out + row] = __fmul_rn(__fadd_rn(s01, s23), sc);
     }
 }
 

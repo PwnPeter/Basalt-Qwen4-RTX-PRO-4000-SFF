@@ -80,6 +80,7 @@ void LoadProgress::complete() {
             print_share_locked(s);
         }
     print_weights_locked();
+    w.announced = false;
 }
 
 void LoadProgress::kv(const std::string& target, uint64_t bytes, int64_t tokens, const char* kind) {

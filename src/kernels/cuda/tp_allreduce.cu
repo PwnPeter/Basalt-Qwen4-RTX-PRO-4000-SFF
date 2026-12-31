@@ -51,11 +51,17 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
     float4* out_v = reinterpret_cast<float4*>(out);
 
     float4 reg[8];
-    int r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 v = in_v[i];
-        if (r_idx < 8) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + r * kThreads;
+        if (i < n_vec) {
+            const float4 v = in_v[i];
+            reg[r] = v;
+            st_wt_v4_f32(peer_v + i, v);
+        }
+    }
+    for (int i = tid + 8 * kThreads; i < n_vec; i += kThreads) {
+        st_wt_v4_f32(peer_v + i, in_v[i]);
     }
 
     __syncthreads();
@@ -70,9 +76,23 @@ tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
     }
     if (__syncthreads_or(!ok)) return;
 
-    r_idx = 0;
-    for (int i = tid; i < n_vec; i += kThreads) {
-        const float4 a = (r_idx < 8) ? reg[r_idx++] : in_v[i];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int i = tid + r * kThreads;
+        if (i < n_vec) {
+            const float4 a = reg[r];
+            const float4 b = ld_cg_v4_f32(my_v + i);
+            float4 res;
+            if (rank == 0) {
+                res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
+            } else {
+                res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
+            }
+            out_v[i] = res;
+        }
+    }
+    for (int i = tid + 8 * kThreads; i < n_vec; i += kThreads) {
+        const float4 a = in_v[i];
         const float4 b = ld_cg_v4_f32(my_v + i);
         float4 res;
         if (rank == 0) {
@@ -154,11 +174,17 @@ tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
     float4* out_v = reinterpret_cast<float4*>(out);
 
     float4 reg[4];
-    int r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 v = in_v[i];
-        if (r_idx < 4) reg[r_idx++] = v;
-        st_wt_v4_f32(peer_v + i, v);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int i = gtid + r * gstride;
+        if (i < n_vec) {
+            const float4 v = in_v[i];
+            reg[r] = v;
+            st_wt_v4_f32(peer_v + i, v);
+        }
+    }
+    for (int i = gtid + 4 * gstride; i < n_vec; i += gstride) {
+        st_wt_v4_f32(peer_v + i, in_v[i]);
     }
 
     __syncthreads();
@@ -180,9 +206,23 @@ tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
     pdl_launch_dependents();
     if (failed) return;
 
-    r_idx = 0;
-    for (int i = gtid; i < n_vec; i += gstride) {
-        const float4 a = (r_idx < 4) ? reg[r_idx++] : in_v[i];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int i = gtid + r * gstride;
+        if (i < n_vec) {
+            const float4 a = reg[r];
+            const float4 b = ld_cg_v4_f32(my_v + i);
+            float4 res;
+            if (rank == 0) {
+                res.x = a.x + b.x; res.y = a.y + b.y; res.z = a.z + b.z; res.w = a.w + b.w;
+            } else {
+                res.x = b.x + a.x; res.y = b.y + a.y; res.z = b.z + a.z; res.w = b.w + a.w;
+            }
+            out_v[i] = res;
+        }
+    }
+    for (int i = gtid + 4 * gstride; i < n_vec; i += gstride) {
+        const float4 a = in_v[i];
         const float4 b = ld_cg_v4_f32(my_v + i);
         float4 res;
         if (rank == 0) {

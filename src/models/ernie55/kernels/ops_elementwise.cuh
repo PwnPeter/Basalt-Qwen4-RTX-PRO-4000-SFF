@@ -110,7 +110,7 @@ __global__ void bf16_widen_kernel(const uint16_t* __restrict__ in, float* __rest
 __global__ void split_sigmoid_route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                                            const float* __restrict__ scale, int n_expert, int top_k, bool renorm,
                                            int32_t* __restrict__ ids, float* __restrict__ weights,
-                                           kernels::ResidentTabs held, float route_prior) {
+                                           const __grid_constant__ kernels::ResidentTabs held, float route_prior) {
     bk::pdl_wait();
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -258,7 +258,8 @@ __global__ void split_sigmoid_route_kernel(const float* __restrict__ logits, con
 __global__ void __launch_bounds__(256) split_sigmoid_route_sort_kernel(const float* logits, const float* __restrict__ bias,
                                                                        const float* __restrict__ scale, int n_expert,
                                                                        int top_k, bool renorm, int32_t* ids,
-                                                                       float* weights, kernels::ResidentTabs held,
+                                                                       float* weights,
+                                                                       const __grid_constant__ kernels::ResidentTabs held,
                                                                        float route_prior) {
     bk::pdl_wait();
     const int t = blockIdx.x, tid = threadIdx.x;

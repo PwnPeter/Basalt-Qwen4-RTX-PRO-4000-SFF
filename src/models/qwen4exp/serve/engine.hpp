@@ -17,6 +17,7 @@
 #include "hot_expert_stickiness.hpp"
 #include "tier_rank.hpp"
 #include "swap_stage.hpp"
+#include "promotion_ring.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -40,8 +41,6 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
-#include "basalt/core/staged_read.hpp"
-#include "../prefill/io_budget_pacer.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/core/model_file.hpp"
@@ -293,6 +292,7 @@ private:
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
     bool all_experts_resident{};
+    bool drive_fed_{};   ///< one card, and a prompt streams most of its experts from the drive (serve::drive_fed)
     // --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays empty
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
@@ -314,11 +314,13 @@ private:
     // the next round's ranking, made while the lone slot's drafts run, with what it read and its arguments
     SwapRankSnapshot ahead_in_;
     std::vector<Swap> ahead_swaps_;
+    std::vector<int32_t> ahead_res_;
     bool ahead_ready_{}, ahead_across_{}, ahead_sat_{};
     size_t ahead_base_{}, ahead_cap_{}, ahead_satn_{};
     std::vector<uint8_t> xq_taken_;
+    std::vector<uint8_t> ram_held_;
     bool adapt_fast{};
-    float fast_decay{};
+    float fast_decay{}, direct_decay{};
     struct XSwap {
         int32_t layer, in, out, lout, slot;
         uint64_t off;
@@ -329,6 +331,7 @@ private:
     bool xq_across{};
     std::vector<XSwap> xq{};
     int xq_stage{};
+    bool xq_direct_{};   ///< the round's experts all come from the SSD: nothing is copied back, and it lands a window later
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     std::atomic<uint64_t> adapt_in_bytes{}, adapt_out_bytes{}, adapt_worker_ns{};
@@ -342,13 +345,10 @@ private:
     bool xq_words{};
     uint32_t* xq_pin{};
     cudaEvent_t p2p_ev{};
-    // Lazy-allocated 2-slot pinned O_DIRECT bounce ring for async adaptive SSD->VRAM swaps (0 bytes on NVFP4).
-    static constexpr int kXqSsdSlots = 2;
-    uint8_t* xq_ssd_buf_[kXqSsdSlots]{};
-    cudaEvent_t xq_ssd_ev_[kXqSsdSlots]{};
-    size_t xq_ssd_buf_bytes_{};
-    basalt::core::DirectFdCache xq_ssd_directs_{};
-    basalt::prefill::IoBudgetPacer xq_ssd_pacer_{};
+    // The PromotionRing's pinned slots and a fence a half, allocated by the first round that reads the SSD.
+    uint8_t* xq_ring_{};
+    size_t xq_ring_slot_{};   ///< bytes a slot
+    cudaEvent_t xq_ring_ev_[2]{};
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
@@ -569,14 +569,17 @@ private:
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
     void apply_pending(bool wait, bool exchanges = true);
-    void refresh_file_tier_flags();
-    SwapRankInput rank_input();
+    void refresh_file_tier_flags(const std::vector<int32_t>& res);
+    bool refill_slots(basalt::core::ExpertCache& xc, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
+    void aim_loan(PfPart& p, const std::vector<uint32_t>& hist);
+    SwapRankInput rank_input(const std::vector<int32_t>& res);
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
     void rank_ahead();
     bool adapt();
     void xq_settle();
     bool xq_round();
+    bool promotion_ring(size_t slot_bytes);
     bool xq_advance(bool wait);
     bool xq_drain();
     void save_profile(const char* why);

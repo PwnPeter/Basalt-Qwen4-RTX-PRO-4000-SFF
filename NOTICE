@@ -6,20 +6,25 @@ All custom SM 12.0a CUDA kernel and runtime optimizations for Qwen4 35B A3B
 on NVIDIA RTX PRO 4000 Blackwell SFF (24 GiB GDDR7 ECC, 432 GB/s) — including
 the zero-latency hybrid `--drafter auto` Arbiter (`DFlash-2 <-> MTP`, zero-tax
 standby MTP ring, `DeferredTapRing::spills()` hole-free context preservation,
-pooled `RateLead` yield-gated routing, spare-row second DFlash-2 choice on both
-INT8 and NVFP4 KV, productive block locks, 2x75K recovery), 100% VRAM expert
-residency & elastic-KV budgeting, 0-ULP SM 12.0a fused kernels (single-launch
-route + plan + pack + shared-expert gate, 64-thread `hc_fp8_mix` direct
-`cp.async` decode with preloaded up weights and `__reduce_max_sync`,
-`kHcFp8CombineColumns=8`, `native_router_pair_plan_2048` T=1..16, W8A8 head
-Q8 bypass, PDL-chained decode/verify, 48 MiB L2-aware GDN & INT8 prefill,
-fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention, and
-94 eliminated local stack frames across GDN/sampler/candidate/IQ MoE/KV copy),
-inline `io_uring` GETEVENTS direct PLE streaming, lazy-load VRAM headroom
-(+400 MiB) for MXFP8 SSD offload (`IoBudgetPacer`, `DecodeReadQueue` O_DIRECT
-VRAM promotions, buffered hot-set decode, `VramPressureController`), dual-GPU
-AMD + NVIDIA coexistence tuning, benchmarks, visual assets, and documentation
-in this repository — are Copyright (c) 2026 PwnPeter.
+pooled `RateLead` yield-gated routing with long-context hysteresis and probe-
+loser guards, spare-row second DFlash-2 choice on both INT8 and NVFP4 KV,
+productive block locks, 2x75K recovery), 100% VRAM expert residency & elastic-
+KV budgeting, doorbell-safe DFlash-2 tap commit scheduling, 0-ULP SM 12.0a
+fused kernels (single-launch route + plan + pack + shared-expert gate,
+64-thread `hc_fp8_mix` direct `cp.async` decode with preloaded up weights and
+`__reduce_max_sync`, `kHcFp8CombineColumns=8`, `native_router_pair_plan_2048`
+T=1..16, W8A8 head Q8 bypass, PDL-chained decode/verify with coherent dynamic
+activation loads, scoped `L2::evict_first` read-only weight streaming hints,
+48 MiB L2-aware GDN & INT8 prefill, fused SwiGLU MXFP8 prefill epilogues,
+direct INT8 verify attention, and 165 eliminated local stack-frame kernels
+400 -> 235 with 0 LOCAL spills), inline `io_uring` GETEVENTS direct PLE
+streaming, async `PrefillDirectReader` fixed-file `io_uring` SSD prefill with
+LBA-sorted lookahead, aimed SSD loan returns, double-buffered LBA-ordered
+`PromotionRing` (`DecodeReadQueue::run_ordered`), strict dual-GPU SSD swap
+capping (`HotExpertStickiness`), buffered hot-set decode, lazy-load VRAM
+headroom (+400 MiB) & `VramPressureController`, dual-GPU AMD + NVIDIA
+coexistence tuning, benchmarks, visual assets, and documentation in this
+repository — are Copyright (c) 2026 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting PwnPeter, upstream Jesús Gulfo / Basalt

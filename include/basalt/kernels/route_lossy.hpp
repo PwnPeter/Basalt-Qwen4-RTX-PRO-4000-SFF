@@ -23,7 +23,10 @@ struct ResidentTabs {
     void add(const int32_t* tab) { if (tab != nullptr && n < kMax) t[n++] = tab; }
     ROUTE_LOSSY_HD bool held(int32_t e) const {
         bool in = false;
-        for (int q = 0; q < n; ++q) in |= t[q][e] >= 0;
+        if (n > 0) in |= t[0][e] >= 0;
+        if (n > 1) in |= t[1][e] >= 0;
+        if (n > 2) in |= t[2][e] >= 0;
+        if (n > 3) in |= t[3][e] >= 0;
         return in;
     }
 };

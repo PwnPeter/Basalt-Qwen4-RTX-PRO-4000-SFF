@@ -69,7 +69,7 @@ pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, f
 #pragma unroll 2
     for (int i = 0; i < nb / 16; ++i) {
         const int u = wp + 16 * i;
-        const unsigned lo = __ldg(xg + u * 9 + 1 + t), hi = __ldg(xg + u * 9 + 5 + t);
+        const unsigned lo = xg[u * 9 + 1 + t], hi = xg[u * 9 + 5 + t];
         const unsigned ml = all_columns(lo), mh = all_columns(hi);
         const unsigned s = __ldg(sc + 8 * u);
         const unsigned* p = tile + 128 * u;
@@ -77,8 +77,8 @@ pair_down(const unsigned char* __restrict__ w, const unsigned* __restrict__ x, f
         const unsigned b = conditional_word(p + 32, ml >> 16);
         const unsigned d = conditional_word(p + 64, mh & 65535u);
         const unsigned e = conditional_word(p + 96, mh >> 16);
-        const float dx0 = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x0 + u * 9))));
-        const float dx1 = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x1 + u * 9))));
+        const float dx0 = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x0 + u * 9)));
+        const float dx1 = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x1 + u * 9)));
         const float dw0 = mxmma::ue8m0_f32(s & 255u), dw1 = mxmma::ue8m0_f32(s >> 8);
         unsigned a0[4] = {mxmma::e4m3x2_half2(a), mxmma::e4m3x2_half2(a >> 16), mxmma::e4m3x2_half2(b),
                           mxmma::e4m3x2_half2(b >> 16)};
@@ -195,9 +195,9 @@ mx_packed32_kernel(const uint8_t* __restrict__ w, const Set32<K>* __restrict__ x
             }
 #pragma unroll
             for (int ct = 0; ct < 4; ++ct) {
-                const float2 d = __ldg(&x->scales[u][ct][t]);
+                const float2 d = x->scales[u][ct][t];
                 uint4 b;
-                const uint2 r = __ldg(&x->values[u][ct][lane]);
+                const uint2 r = x->values[u][ct][lane];
                 mxmma::s8x4_half2(r.x, b.x, b.y);
                 mxmma::s8x4_half2(r.y, b.z, b.w);
                 float z[4];

@@ -87,11 +87,24 @@ void test_direct_fd_cache_and_ring() {
     using basalt::prefill::detail::StageRing;
     namespace fs = std::filesystem;
 
-    // Verify dynamic StageRing sizing for RAM (32) vs O_DIRECT file-tier (64).
+    // Verify dynamic StageRing sizing for RAM (32) vs O_DIRECT file-tier (64) plus non-blocking try_acquire/cancelled.
     check(StageRing::kMemDepth == 32 && StageRing::kFileDepth == 64 && StageRing::depth == 64,
           "StageRing: 32 RAM / 64 file depths");
     check(StageRing::buffers(64, StageRing::kMemDepth) == 32, "StageRing::buffers clamps RAM tier to 32");
     check(StageRing::buffers(96, StageRing::kFileDepth) == 64, "StageRing::buffers expands file tier to 64");
+    {
+        StageRing r;
+        r.reset(4);
+        check(r.try_acquire(0) && !r.try_acquire(4) && !r.cancelled(0),
+              "StageRing::try_acquire: slot 0 free for gen 0, busy for gen 1");
+        r.publish(0);
+        check(!r.try_acquire(0) && r.ready(0), "StageRing::publish transitions slot 0 from acquire to ready");
+        r.issued(0);
+        check(r.try_acquire(4), "StageRing::issued advances slot 0 to gen 1 for non-blocking acquire");
+        r.cancel();
+        check(r.cancelled(4) && !r.try_acquire(4) && !r.acquire(4),
+              "StageRing::cancel marks all slots cancelled and rejects both try_acquire and acquire");
+    }
 
     const fs::path p1 = fs::temp_directory_path() / "basalt_w1_direct_cache_1.bin";
     const fs::path p2 = fs::temp_directory_path() / "basalt_w1_direct_cache_2.bin";

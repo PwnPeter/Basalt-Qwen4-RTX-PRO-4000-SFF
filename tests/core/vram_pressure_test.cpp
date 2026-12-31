@@ -129,6 +129,23 @@ int main() {
         t.s.live_slots = full;
         check(t.poll(39) == full && t.controller.ceiling(full) == full, "wake repays pressure debt");
     }
+    {
+        // Stale restoring_ state is cleared on subsequent evaluate() if a caller skips resized().
+        Test t;
+        t.poll(0);
+        t.s.external_bytes += 768 * MiB;
+        check(t.poll(1) == full - 512, "shrink under external pressure");
+        t.apply(full - 512);
+        t.s.external_bytes = nvfp4.external_bytes;
+        t.s.free_bytes = nvfp4.free_bytes + 1024 * MiB;
+        check(t.poll(2) == full - 512 && t.poll(14) == full && t.controller.restoring(),
+              "idle clear interval marks restoring");
+        // Skip t.apply(...) and re-introduce external pressure: next evaluate() must clear restoring().
+        t.s.external_bytes += 768 * MiB;
+        t.s.free_bytes = 200 * MiB;
+        check(t.poll(15) < full - 512 && !t.controller.restoring() && t.controller.ceiling(full) == full - 512,
+              "returning pressure clears unapplied restoring state");
+    }
     std::printf("vram_pressure_test: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

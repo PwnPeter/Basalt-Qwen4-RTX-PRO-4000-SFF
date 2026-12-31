@@ -103,6 +103,24 @@ int main() {
               "SwapRankSnapshot invalidates when on_file span size changes");
     }
 
+    // A promoted expert without a RAM copy returns to disk on eviction.
+    {
+        const std::vector<float> usage = {2.0f, 3.0f, 2.0f};
+        const std::vector<int32_t> res = {0, 1, -1}, profile = {0, 1, 2};
+        const std::vector<uint8_t> disk = {1, 0, 1};
+        const SwapRankInput in{1, 3, usage, res, profile, {}, {}, disk};
+        (void) ranker.across(in, 1, 1, 2, swaps);
+        check(swaps.size() == 1 && swaps[0].in == 2 && swaps[0].out == 1 && swaps[0].gain == 2.0f,
+              "an equally hot disk-backed resident survives an SSD promotion across layers");
+        (void) ranker.by_layer(in, 0.0f, 1, 2, swaps);
+        check(swaps.size() == 1 && swaps[0].out == 1 && swaps[0].gain == 2.0f,
+              "per-layer ranking also prices the cost of the next miss after eviction");
+        const std::vector<int32_t> peer = {0, -1, -1};
+        const SwapRankInput mirrored{1, 3, usage, res, profile, peer, {}, disk};
+        (void) ranker.across(mirrored, 1, 1, 2, swaps);
+        check(swaps.size() == 1 && swaps[0].out == 0, "peer copies remove the SSD eviction penalty");
+    }
+
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

@@ -184,6 +184,9 @@ public:
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);
+    /// Most of what a prompt streams comes off the drive, slower than the link: a deep ring would only wait for it, so
+    /// the layouts made from now on stream through the staged walk's slots.
+    static void set_drive_fed(bool on);
     /// The ring depth of the current layout.
     int ring_depth() const;
     static double pinned_share();

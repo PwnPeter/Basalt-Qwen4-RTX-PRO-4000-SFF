@@ -19,6 +19,10 @@ __device__ __forceinline__ void mxfp4_cp_async_ca_16(void* smem_ptr, const void*
     ptx::cp_async_ca_16(smem_ptr, glob_ptr);
 }
 
+__device__ __forceinline__ void mxfp4_cp_async_w_16(void* smem_ptr, const void* glob_ptr, uint64_t policy) {
+    ptx::cp_async_cg_16_hint(smem_ptr, glob_ptr, policy);
+}
+
 __device__ __forceinline__ void mxfp4_cp_async_commit() { ptx::cp_async_commit(); }
 
 template<int N>
@@ -121,14 +125,15 @@ __device__ __forceinline__ void mxfp4_gu_rows2_pass32(const uint8_t* __restrict_
         s1[c] = 0.0f;
     }
 
+    const uint64_t w_policy = ptx::evict_first_policy();
     auto issue32 = [&](int stage, int p) {
         if (valid_warp) {
             uint8_t* ds = sw_w + stage * 1088;
             const size_t po = static_cast<size_t>(p) * 544;
-            mxfp4_cp_async_ca_16(ds + lane * 16, wr0 + po + lane * 16);
-            if (lane < 2) mxfp4_cp_async_ca_16(ds + (lane + 32) * 16, wr0 + po + (lane + 32) * 16);
-            mxfp4_cp_async_ca_16(ds + 544 + lane * 16, wr1 + po + lane * 16);
-            if (lane < 2) mxfp4_cp_async_ca_16(ds + 544 + (lane + 32) * 16, wr1 + po + (lane + 32) * 16);
+            mxfp4_cp_async_w_16(ds + lane * 16, wr0 + po + lane * 16, w_policy);
+            if (lane < 2) mxfp4_cp_async_w_16(ds + (lane + 32) * 16, wr0 + po + (lane + 32) * 16, w_policy);
+            mxfp4_cp_async_w_16(ds + 544 + lane * 16, wr1 + po + lane * 16, w_policy);
+            if (lane < 2) mxfp4_cp_async_w_16(ds + 544 + (lane + 32) * 16, wr1 + po + (lane + 32) * 16, w_policy);
         }
         if (warp < n) {
             const uint8_t* xsrc = reinterpret_cast<const uint8_t*>(xq + my_x_off + p * 32);
@@ -179,8 +184,8 @@ __device__ __forceinline__ void mxfp4_gu_rows2_pass32(const uint8_t* __restrict_
         const int p16 = n_passes32 * 2;
         if (valid_warp) {
             const size_t po = static_cast<size_t>(p16) * 272;
-            if (lane < 17) mxfp4_cp_async_ca_16(sw_w + lane * 16, wr0 + po + lane * 16);
-            if (lane < 17) mxfp4_cp_async_ca_16(sw_w + 544 + lane * 16, wr1 + po + lane * 16);
+            if (lane < 17) mxfp4_cp_async_w_16(sw_w + lane * 16, wr0 + po + lane * 16, w_policy);
+            if (lane < 17) mxfp4_cp_async_w_16(sw_w + 544 + lane * 16, wr1 + po + lane * 16, w_policy);
         }
         if (warp < n) {
             const uint8_t* xsrc = reinterpret_cast<const uint8_t*>(xq + my_x_off + p16 * 16);
@@ -316,6 +321,7 @@ __device__ __forceinline__ void mxfp4_down_cpasync_stage(int bx, int by, int gy,
     const int nr = min(16, static_cast<int>(L.n_embd) - blk_row0);
     const size_t blk_w_off = L.down_off + static_cast<size_t>(blk_row0) * L.d_row;
 
+    const uint64_t w_policy = ptx::evict_first_policy();
     auto issue_weights = [&](const uint8_t* src) {
         if (nr == 16) {
             constexpr int kFull = kBlkU4 / 256;
@@ -323,17 +329,17 @@ __device__ __forceinline__ void mxfp4_down_cpasync_stage(int bx, int by, int gy,
 #pragma unroll
             for (int i = 0; i < kFull; ++i) {
                 const int u = i * 256 + tid;
-                mxfp4_cp_async_ca_16(sw + u * 16, src + u * 16);
+                mxfp4_cp_async_w_16(sw + u * 16, src + u * 16, w_policy);
             }
             if constexpr (kRem > 0) {
                 if (tid < kRem) {
                     const int u = kFull * 256 + tid;
-                    mxfp4_cp_async_ca_16(sw + u * 16, src + u * 16);
+                    mxfp4_cp_async_w_16(sw + u * 16, src + u * 16, w_policy);
                 }
             }
         } else {
             const int nu4 = (nr * kRowB) / 16;
-            for (int u = tid; u < nu4; u += 256) mxfp4_cp_async_ca_16(sw + u * 16, src + u * 16);
+            for (int u = tid; u < nu4; u += 256) mxfp4_cp_async_w_16(sw + u * 16, src + u * 16, w_policy);
         }
         mxfp4_cp_async_commit();
     };
@@ -419,7 +425,8 @@ __global__ void __launch_bounds__(256, 3) native_down_mxfp4_cpasync_kernel(
 // 16-byte boundary (51 cp.async copies). Lane l takes calls l and l + 32 of each row (blocks l / 2 and 16 + l / 2, the
 // second for l < 16), in row_dot_multi's order and warp tree, so the bits are native_gu_multi_kernel's.
 __device__ __forceinline__ void mxfp4_pair24_copy(const uint8_t* __restrict__ wpair, uint8_t* __restrict__ sw, int lane) {
-    for (int u = lane; u < 51; u += 32) mxfp4_cp_async_ca_16(sw + u * 16, wpair + u * 16);
+    const uint64_t w_policy = ptx::evict_first_policy();
+    for (int u = lane; u < 51; u += 32) mxfp4_cp_async_w_16(sw + u * 16, wpair + u * 16, w_policy);
 }
 
 template<int NC, bool EXACT_N>

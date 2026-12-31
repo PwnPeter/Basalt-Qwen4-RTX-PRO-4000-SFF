@@ -84,27 +84,6 @@ void warm_logits_at(const CpuWarm& c, int layer, int n_tok, const uint8_t* xq,
 }
 #endif
 
-void warm_score_slice(void* ctx, int layer, int n_tok, const uint8_t* xq,
-                      int e0, int e1, float* logits, const std::atomic<bool>& stop) {
-    const CpuWarm& c = *(const CpuWarm*) ctx;
-    warm_logits_at(c, layer, n_tok, xq, e0, e1, logits, stop);
-}
-
-bool warm_resolve_ssd_extent(void* ctx, int layer, int expert, SsdExpertReq& out) {
-    const CpuWarm& c = *(const CpuWarm*) ctx;
-    if (c.src == nullptr || c.src->pinned(layer, expert)) return false;
-    int fd = -1;
-    uint64_t off = 0;
-    if (!c.src->file_extent(layer, expert, fd, off)) return false;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    out.expert = expert;
-    out.fd = fd;
-    out.off = off;
-    out.bytes = (size_t) lay.blob_size(layer, expert);
-    out.fallback_blob = nullptr;   // do not touch FileExpertSource::blob() speculatively (avoids inflating read counters)
-    return out.bytes > 0;
-}
-
 void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     warm_logits_at(c, c.layer, c.n_tok, c.xq, e0, e1, c.logits.data(), stop);
 }

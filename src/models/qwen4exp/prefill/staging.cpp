@@ -57,6 +57,8 @@ Stager::~Stager() {
     { std::lock_guard<std::mutex> plk(pre_mu); pre_quit = true; }
     pre_cv.notify_all();
     for (auto& t : pre_threads) t.join();
+    direct_reader_.clear();
+    pre_direct_reader_.clear();
     {
         std::lock_guard<std::mutex> dlk(direct_mu_);
         directs.clear();
@@ -90,20 +92,60 @@ const uint8_t* Stager::read_job(const Job& jb, uint8_t* dst, int j, bool allow_a
     return dst;
 }
 
-void Stager::work() {
+void Stager::work(int tid) {
     cudaSetDevice(device);
     uint32_t seen = 0;
     for (;;) {
         int ring_depth = kMemRing;
+        bool use_direct = false;
+        int inflight = kIoThreads;
+        size_t burst_cap = SIZE_MAX;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [&] { return quit || gen != seen; });
             if (quit) return;
             seen = gen;
             ring_depth = active_ring;
+            use_direct = main_use_direct_;
+            inflight = direct_inflight_;
+            burst_cap = direct_burst_bytes_;
         }
-        // Drain main-ring jobs only; lookahead prefetch runs on dedicated `pre_threads` so ring backpressure can
-        // never starve or AB-BA deadlock `wait_prefetch()`.
+        // File-backed SSD streaming: worker 0 drives an async DirectFile (io_uring fixed-file + multi-shard)
+        // sliding window without mutex contention or thread-per-read blocking; other workers stay parked.
+        // (`active` was already incremented by `start()` under `mu` so `finish()` can never race ahead of wake.)
+        if (use_direct) {
+            if (tid != 0) continue;
+            if (!main_abort.load(std::memory_order_acquire)) {
+                const int n_jobs = (int) jobs.size();
+                (void) direct_reader_.run(
+                    jobs.data(), n_jobs, inflight, pacer_, main_abort,
+                    [&](int j, bool block) -> uint8_t* {
+                        const int b = j % ring_depth;
+                        if (block) {
+                            if (!ring.acquire(j)) return nullptr;
+                            if (dma_done[(size_t) b] != nullptr) cudaEventSynchronize(dma_done[(size_t) b]);
+                            return buf[(size_t) b];
+                        }
+                        if (!ring.try_acquire(j)) return nullptr;
+                        if (dma_done[(size_t) b] != nullptr && cudaEventQuery(dma_done[(size_t) b]) != cudaSuccess)
+                            return nullptr;
+                        return buf[(size_t) b];
+                    },
+                    [&](int j, const uint8_t* data) {
+                        const int b = j % ring_depth;
+                        staged[(size_t) b] = data;
+                        ring.publish(j);
+                        core::progress_beat();
+                    },
+                    [&](int j, uint8_t* dst) -> const uint8_t* {
+                        return read_job(jobs[(size_t) j], dst, j, /*allow_ahead=*/true);
+                    },
+                    burst_cap);
+            }
+            if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) active.notify_all();
+            continue;
+        }
+        // RAM memcpy path: drain main-ring jobs across `threads`.
         for (;;) {
             active.fetch_add(1, std::memory_order_acq_rel);
             const int j = claim(seen);
@@ -125,17 +167,53 @@ void Stager::work() {
     }
 }
 
-void Stager::work_prefetch() {
+void Stager::work_prefetch(int tid) {
     cudaSetDevice(device);
     uint32_t pre_seen = 0;
     for (;;) {
+        bool use_direct = false;
+        int inflight = 8;
+        size_t burst_cap = SIZE_MAX;
         {
             std::unique_lock<std::mutex> lk(pre_mu);
             pre_cv.wait(lk, [&] { return pre_quit || pre_gen != pre_seen; });
             if (pre_quit) return;
             pre_seen = pre_gen;
+            use_direct = pre_use_direct_;
+            inflight = pre_direct_inflight_;
+            burst_cap = pre_direct_burst_bytes_;
         }
-        // Drain asynchronous lookahead prefetch jobs into dedicated slots [kRing, kBufMax) without touching `ring`.
+        if (use_direct) {
+            if (tid != 0) continue;
+            if (!pre_abort.load(std::memory_order_acquire)) {
+                const int n_pre = (int) pre_jobs.size();
+                (void) pre_direct_reader_.run(
+                    pre_jobs.data(), n_pre, inflight, pacer_, pre_abort,
+                    [&](int p, bool block) -> uint8_t* {
+                        if (pre_abort.load(std::memory_order_acquire)) return nullptr;
+                        const int b = kRing + p;
+                        if (dma_done[(size_t) b] != nullptr) {
+                            if (block) cudaEventSynchronize(dma_done[(size_t) b]);
+                            else if (cudaEventQuery(dma_done[(size_t) b]) != cudaSuccess) return nullptr;
+                        }
+                        return buf[(size_t) b];
+                    },
+                    [&](int p, const uint8_t* data) {
+                        const int b = kRing + p;
+                        staged[(size_t) b] = data;
+                        pre_ready[(size_t) p].store(1, std::memory_order_release);
+                        pre_ready[(size_t) p].notify_all();
+                        core::progress_beat();
+                    },
+                    [&](int p, uint8_t* dst) -> const uint8_t* {
+                        return read_job(pre_jobs[(size_t) p], dst, p, /*allow_ahead=*/false);
+                    },
+                    burst_cap);
+            }
+            if (pre_active.fetch_sub(1, std::memory_order_acq_rel) == 1) pre_active.notify_all();
+            continue;
+        }
+        // Drain asynchronous RAM lookahead prefetch jobs into dedicated slots [kRing, kBufMax) without touching `ring`.
         for (;;) {
             pre_active.fetch_add(1, std::memory_order_acq_rel);
             const int p = claim_prefetch(pre_seen);
@@ -197,9 +275,17 @@ void Stager::start(std::vector<Job>&& js) {
         core::exp_flag("ssd_io_mbps", -1.0), core::exp_flag("ssd_io_burst_mib", -1.0),
         (int) core::exp_flag("ssd_io_threads", -1.0), kIoThreads, kFileRing / 2);
     if (any_file) pacer_.configure(io_cfg);
-    const size_t want_threads = any_file ? std::min(jobs.size(), (size_t) io_cfg.max_io_threads)
-                                         : std::min(jobs.size(), (size_t) init_threads_);
-    while (threads.size() < want_threads) threads.emplace_back([this] { work(); });
+    main_use_direct_ = any_file;
+    direct_inflight_ = std::clamp(io_cfg.max_io_threads, 1, std::min(active_ring, PrefillDirectReader::kMaxInflight));
+    direct_burst_bytes_ = io_cfg.active() ? io_cfg.burst_bytes : SIZE_MAX;
+    main_abort.store(false, std::memory_order_relaxed);
+    // Async DirectFile drives full NVMe queue depth from worker 0; RAM memcpy scales with `init_threads_`.
+    const size_t want_threads = any_file ? size_t{1} : std::min(jobs.size(), (size_t) init_threads_);
+    while (threads.size() < want_threads) {
+        const int wid = (int) threads.size();
+        threads.emplace_back([this, wid] { work(wid); });
+    }
+    if (any_file) active.fetch_add(1, std::memory_order_acq_rel);
     ++gen;
     head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
     cv.notify_all();
@@ -218,6 +304,7 @@ cudaError_t Stager::issued_one(int j, cudaStream_t copy) {
 
 void Stager::finish() {
     head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // acquire every successful claim
+    main_abort.store(true, std::memory_order_release);
     ring.cancel();
     for (;;) {
         const int a = active.load(std::memory_order_acquire);
@@ -244,11 +331,20 @@ void Stager::start_prefetch(std::vector<Job>&& js) {
         core::exp_flag("ssd_io_mbps", -1.0), core::exp_flag("ssd_io_burst_mib", -1.0),
         (int) core::exp_flag("ssd_io_threads", -1.0), kIoThreads, kFileRing / 2);
     if (any_file) pacer_.configure(io_cfg);
+    pre_use_direct_ = any_file;
+    pre_direct_inflight_ = std::clamp(
+        (int) prefetch_threads(pre_jobs.size(), any_file, std::min(io_cfg.max_io_threads, 8), init_threads_),
+        1, PrefillDirectReader::kMaxInflight);
+    pre_direct_burst_bytes_ = io_cfg.active() ? io_cfg.burst_bytes : SIZE_MAX;
     const size_t want_pre = any_file
-        ? std::min(pre_jobs.size(), (size_t) std::max(1, std::min(io_cfg.max_io_threads, 2)))
-        : std::min(pre_jobs.size(), (size_t) std::max(1, std::min(init_threads_, 2)));
-    while (pre_threads.size() < want_pre) pre_threads.emplace_back([this] { work_prefetch(); });
+        ? size_t{1}
+        : prefetch_threads(pre_jobs.size(), false, io_cfg.max_io_threads, init_threads_);
+    while (pre_threads.size() < want_pre) {
+        const int wid = (int) pre_threads.size();
+        pre_threads.emplace_back([this, wid] { work_prefetch(wid); });
+    }
     pre_abort.store(false, std::memory_order_relaxed);
+    if (any_file) pre_active.fetch_add(1, std::memory_order_acq_rel);
     ++pre_gen;
     pre_head.store((uint64_t) pre_gen << 32 | (uint64_t) pre_jobs.size() << 16, std::memory_order_release);
     pre_cv.notify_all();

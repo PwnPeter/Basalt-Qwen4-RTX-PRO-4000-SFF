@@ -2,7 +2,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "../decode/decode_ssd_stager.hpp"
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
@@ -439,46 +438,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         }
         return pick;
     };
-    auto queue = [&](const RegrowFills& fills, std::string& ferr) {
-        auto* stage = drive.d.ssd_stager.get();
-        if (!stage || !drive.d.pressure.restoring()) return xc.refill_queued(*srcp, fills, ferr);
-        // Returning a pressure cut must not bring the evicted tail into the OS page cache.
-        RegrowFills held;
-        std::vector<basalt::core::SsdExpertReq> disk;
-        for (const auto& [id, slot] : fills) {
-            const int64_t l = id / g.n_expert, ex = id % g.n_expert;
-            int fd;
-            uint64_t pos;
-            if (srcp->file_extent(l, ex, fd, pos)) disk.push_back({slot, fd, pos, (size_t) lay.blob_size(l, ex)});
-            else held.emplace_back(id, slot);
-        }
-        if (!disk.empty()) {
-            if (!stage->configure(lay.max_blob, basalt::core::decode_io_budget())) {
-                ferr = "could not stage the pressure refill";
-                return false;
-            }
-            constexpr int width = basalt::core::DecodeSsdStager::kWaveSlots;
-            for (size_t i = 0; i < disk.size(); i += width) {
-                basalt::core::SsdExpertReq items[width];
-                const uint8_t* blobs[width];
-                const int n = (int) std::min<size_t>(width, disk.size() - i);
-                stage->start_wave(0, disk.data() + i, n, false);
-                const int got = stage->wait_wave(0, items, blobs);
-                if (got != n || std::find(blobs, blobs + n, nullptr) != blobs + n) {
-                    ferr = "short read restoring expert slots";
-                    return false;
-                }
-                for (int j = 0; j < n; ++j) {
-                    if (!xc.fill_slot_queued(items[j].expert, blobs[j], ferr, items[j].bytes)) {
-                        xc.sync_queued(ferr, true);
-                        return false;
-                    }
-                }
-                if (!xc.sync_queued(ferr, true)) return false;   // the slab may be reused after the fence
-            }
-        }
-        return held.empty() || xc.refill_queued(*srcp, held, ferr);
-    };
+    auto queue = [&](const RegrowFills& fills, std::string& ferr) { return refill_slots(xc, fills, ferr); };
     auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr, /*drain_on_failure=*/true); };
     RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is

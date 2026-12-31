@@ -520,22 +520,6 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot();
         const int n = T;
         progress_at("verify window: the CPU experts of layer", l);
-        const bool can_warm_next = tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_;
-        if (can_warm_next && warm_ssd_stager_ != nullptr) {
-            NextLayerPredict pred;
-            pred.layer = (int) (l + 1);
-            pred.n_tok = std::min(n, (int) kVerifyDmMaxRows);
-            pred.n_expert = (int) g.n_expert;
-            pred.k = (int) ss.k;
-            pred.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            pred.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            pred.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            pred.score_slice = &warm_score_slice;
-            pred.score_ctx = dm_->warm;
-            pred.resolve_extent = &warm_resolve_ssd_extent;
-            pred.resolve_ctx = dm_->warm;
-            warm_ssd_stager_->arm_next_layer(pred);
-        }
         if (tail_on() && T <= dm_rows_) {   // the ring's own rows and tiers: the pool computes the CPU's entries only, for windows the tail holds
             const basalt::kernels::DmRing& R = dm_->h_ring[k];
             sink_.ext_kind = R.kind;
@@ -545,7 +529,6 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         } else if (pool != nullptr)
             pool(user, h_x_, h_ids_, n, ss.k,
                  h_ymiss_, l);
-        if (warm_ssd_stager_ != nullptr) warm_ssd_stager_->disarm_next_layer();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
@@ -581,7 +564,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             auto f = std::exchange(fl_.taps_hook, nullptr);
             f();
         }
-        if (can_warm_next && (warm_ssd_stager_ == nullptr || !warm_ssd_stager_->is_prefetching_layer((int) (l + 1)))) {
+        if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
             w.layer = (int) (l + 1);

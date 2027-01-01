@@ -17,11 +17,19 @@ SM 12.0a fused kernels (single-launch route + plan + pack + shared-expert gate,
 T=1..16, W8A8 head Q8 bypass, PDL-chained decode/verify with coherent dynamic
 activation loads, discrete 48 MiB L2-cached `__ldg` weight loads, direct MoE
 tile indexing (`max_group`) and compact discrete MXFP8 tile schedule
-(`kMxNarrow`), generalized `try_sample_compact` short-list pre-filter up to
-262,144 vocab with per-row seeds/counters, 48 MiB L2-aware GDN & INT8 prefill,
-fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention, and 167
-eliminated local stack-frame kernels 400 -> 233 with 0 LOCAL spills and 0 PDL
-violations), inline `io_uring` GETEVENTS direct PLE streaming, async
+(`kMxNarrow`), L2-aware tile-first streaming QSA prefill (`qsa_stream`) with
+`ldmatrix.x4` and `>128K` context support (#5027), wide `BF_QT=128` BF16
+`ldmatrix` QSA scorer, single-CTA zero-scratch top-k selection with 24 MiB
+L2-capped score windows and radix sync hardening, cluster-scope `mbarrier`
+acquire ordering (`acquire.cluster`) in decode QSA top-k cluster kernels,
+exact two-stage `Q6_K` head rescoring (#5763) preserving the generalized
+`try_sample_compact` 262,144-vocab short-list sampler with per-row seeds and
+counters, discrete `device_copy` synchronization (#5759), opt-in SSD-aware
+`--route-tail-skip` (strictly OFF `default=0`), 48 MiB L2-aware GDN & INT8
+prefill, fused SwiGLU MXFP8 prefill epilogues, direct INT8 verify attention,
+and 168 eliminated local stack-frame kernels 400 -> 232 on CUDA 13.3 (-5
+additional entries / -816 B in `spill_baseline.txt`) with 0 LOCAL spills and
+0 PDL violations), inline `io_uring` GETEVENTS direct PLE streaming, async
 `PrefillDirectReader` fixed-file + `IORING_OP_READ_FIXED` registered-buffer
 `io_uring` SSD prefill with contiguous pinned slabs, LBA-sorted coalesced
 lookahead and out-of-order span-safe retirement (`span_done_`), aimed SSD loan
@@ -30,13 +38,17 @@ with coalesced promotion reads and thermal-safe swap pacing
 (`HotExpertStickiness`), buffered hot-set decode, lazy-load VRAM headroom
 (+400 MiB) & `VramPressureController`, upstream MIT serving harvests (#5158
 user/tool prompt-cache checkpoints, #5021 concurrent vision encode turns /
-EYIELD, `frexp/ldexp` DraftPolicy renormalization, DMTP/vision warm-up trims),
-dual-GPU AMD + NVIDIA coexistence tuning, benchmarks, visual assets, and
-documentation in this repository — are Copyright (c) 2026-2027 PwnPeter.
+EYIELD, #5512 multi-slot KV park cell retention with RAM-pressure-safe reuse
+and post-admission prefix copy retry, #5266 committed-copy packed draft skip,
+#5749 integer/UTF-16 parser hardening, #5741 long-request/vision turn fairness
+and vision scratch lock cleanup, `frexp/ldexp` DraftPolicy renormalization,
+DMTP/vision warm-up trims), dual-GPU AMD + NVIDIA coexistence tuning,
+benchmarks, visual assets, and documentation in this repository — are
+Copyright (c) 2026-2027 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting PwnPeter, upstream Jesús Gulfo / Basalt
-Contributors, and Ryan Kojima (SmallTide).
+Contributors, Ryan Kojima (SmallTide), and SGLang Contributors (Apache-2.0).
 
 Trademarks: The NVIDIA, RTX PRO, Blackwell, AMD, and Qwen names and logos
 shown in assets/ and documentation belong to their respective owners. They
@@ -54,6 +66,9 @@ Upstream & Third-Party Credits
   including NVFP4, MXFP8, and RadixArk's DFlash-2 drafter
   (https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) are distributed
   separately under their respective licenses.
+- Cluster-Scope `mbarrier` Acquire Ordering (`qsa_select_cluster.cuh`):
+  Inspired by SGLang commit `a2fc9f63` (Apache License 2.0, Copyright SGLang
+  Contributors — https://github.com/sgl-project/sglang).
 
 - The VRAM pressure controller in include/basalt/core/vram_pressure.hpp adapts
   SmallTide's crates/smalltide-tide/src/vram_pressure.rs

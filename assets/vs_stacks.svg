@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="880" height="548" viewBox="0 0 880 548">
   <title>Single-User Decode on RTX PRO 4000 Blackwell SFF (432 GB/s Only)</title>
-  <desc>Measured single-user decode tok/s on 432 GB/s RTX PRO 4000 Blackwell SFF cards only, higher is better. This Engine Composite (1x 60W) 442.1 (704.0 structured); Upstream Basalt v0.12 Composite (1x 60W) 316.5; Upstream Basalt v0.7.3 Composite (1x 70W) 310.1; This Engine Code DF2 (1x 60W) 283.5 (264.3 auto); Infernix v1.2.0 Code (1x 60W) 244.9; This Engine Prose (1x 60W) 175.7 (160.8 auto); Upstream Basalt v0.12 Code (1x 60W) 151.2; llama.cpp Q4_K_M (1x 70W) 147.0; Upstream Basalt v0.12 Prose (1x 60W) 108.3; This Engine MXFP8 SSD (1x 60W, 0.5 GiB RAM) 93.4 avg (100.6 peak, 96.0 coexist); Strata Quantized (2x 70W) 84.0; llama.cpp GGUF Q4 (2x 70W) 71.0.</desc>
+  <desc>Measured single-user decode tok/s on 432 GB/s RTX PRO 4000 Blackwell SFF cards only, higher is better. This Engine Composite (1x 60W) 426.8 (702.4 structured); Upstream Basalt v0.12 Composite (1x 60W) 316.5; Upstream Basalt v0.7.3 Composite (1x 70W) 310.1; This Engine Code DF2 (1x 60W) 284.7 (276.2 auto); Infernix v1.2.0 Code (1x 60W) 244.9; This Engine Prose (1x 60W) 167.8 (160.4 mtp); Upstream Basalt v0.12 Code (1x 60W) 151.2; llama.cpp Q4_K_M (1x 70W) 147.0; This Engine MXFP8 SSD (1x 60W, 0.5 GiB RAM) 119.9 avg (127.9 peak, 110.7 coexist); Upstream Basalt v0.12 Prose (1x 60W) 108.3; Strata Quantized (2x 70W) 84.0; llama.cpp GGUF Q4 (2x 70W) 71.0.</desc>
   <rect x="0.5" y="0.5" width="879" height="547" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
   <path d="M295.5 92V500M375.5 92V500M455.5 92V500M535.5 92V500M615.5 92V500" fill="none" stroke="#21262d" stroke-width="1"/>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
     <text x="28" y="34" font-size="15.5" font-weight="600" fill="#f0f6fc">Single-User Decode on RTX PRO 4000 Blackwell SFF</text>
-    <text x="28" y="54" font-size="12" fill="#8b949e">Measured tok/s on 432 GB/s SFF cards only &#8212; Full-Height 672 GB/s excluded (structured hits 704.0 tok/s)</text>
+    <text x="28" y="54" font-size="12" fill="#8b949e">Measured tok/s on 432 GB/s SFF cards only &#8212; Full-Height 672 GB/s excluded (structured hits 702.4 tok/s)</text>
     <g font-size="11.5" fill="#8b949e">
       <rect x="318" y="68" width="10" height="10" rx="2" fill="#3fb950"/>
       <text x="333" y="77" fill="#c9d1d9" font-weight="500">This Engine (NVFP4, 60W)</text>
@@ -23,34 +23,34 @@
       <text x="282" y="284.5" fill="#56d364" font-weight="600">This Engine &#183; Prose (1&#215; 60W)</text>
       <text x="282" y="318.5" fill="#8b949e">Upstream Basalt v0.12 &#183; Code (60W)</text>
       <text x="282" y="352.5" fill="#8b949e">llama.cpp Q4_K_M (1&#215; 70W)</text>
-      <text x="282" y="386.5" fill="#8b949e">Upstream Basalt v0.12 &#183; Prose (60W)</text>
-      <text x="282" y="420.5" fill="#6cb6ff" font-weight="600">This Engine &#183; MXFP8 SSD (1&#215; 60W)</text>
+      <text x="282" y="386.5" fill="#6cb6ff" font-weight="600">This Engine &#183; MXFP8 SSD (1&#215; 60W)</text>
+      <text x="282" y="420.5" fill="#8b949e">Upstream Basalt v0.12 &#183; Prose (60W)</text>
       <text x="282" y="454.5" fill="#8b949e">Strata &#183; Quantized (2&#215; 70W)</text>
       <text x="282" y="488.5" fill="#8b949e">llama.cpp GGUF Q4 (2&#215; 70W)</text>
     </g>
-    <rect x="296" y="100" width="353.7" height="20" rx="4" fill="#3fb950"/>
+    <rect x="296" y="100" width="341.4" height="20" rx="4" fill="#3fb950"/>
     <rect x="296" y="134" width="253.2" height="20" rx="4" fill="#6e7681"/>
     <rect x="296" y="168" width="248.1" height="20" rx="4" fill="#6e7681"/>
-    <rect x="296" y="202" width="226.8" height="20" rx="4" fill="#3fb950"/>
+    <rect x="296" y="202" width="227.8" height="20" rx="4" fill="#3fb950"/>
     <rect x="296" y="236" width="195.9" height="20" rx="4" fill="#6e7681"/>
-    <rect x="296" y="270" width="140.6" height="20" rx="4" fill="#3fb950"/>
+    <rect x="296" y="270" width="134.2" height="20" rx="4" fill="#3fb950"/>
     <rect x="296" y="304" width="121.0" height="20" rx="4" fill="#6e7681"/>
     <rect x="296" y="338" width="117.6" height="20" rx="4" fill="#6e7681"/>
-    <rect x="296" y="372" width="86.6" height="20" rx="4" fill="#6e7681"/>
-    <rect x="296" y="406" width="74.7" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="296" y="372" width="95.9" height="20" rx="4" fill="#58a6ff"/>
+    <rect x="296" y="406" width="86.6" height="20" rx="4" fill="#6e7681"/>
     <rect x="296" y="440" width="67.2" height="20" rx="4" fill="#6e7681"/>
     <rect x="296" y="474" width="56.8" height="20" rx="4" fill="#6e7681"/>
     <g font-size="12.5">
-      <text x="659.7" y="114.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">442.1 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">704.0 struct</tspan></text>
+      <text x="647.4" y="114.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">426.8 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">702.4 struct</tspan></text>
       <text x="559.2" y="148.5" fill="#c9d1d9">316.5 tok/s</text>
       <text x="554.1" y="182.5" fill="#c9d1d9">310.1 tok/s</text>
-      <text x="532.8" y="216.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">283.5 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">264.3 auto</tspan></text>
+      <text x="533.8" y="216.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">284.7 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">276.2 auto</tspan></text>
       <text x="501.9" y="250.5" fill="#c9d1d9">244.9 tok/s</text>
-      <text x="446.6" y="284.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">175.7 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">160.8 auto</tspan></text>
+      <text x="440.2" y="284.5" fill="#f0f6fc"><tspan font-weight="600" fill="#f0f6fc">167.8 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#56d364">160.4 mtp</tspan></text>
       <text x="427.0" y="318.5" fill="#c9d1d9">151.2 tok/s</text>
       <text x="423.6" y="352.5" fill="#c9d1d9">147.0 tok/s</text>
-      <text x="392.6" y="386.5" fill="#c9d1d9">108.3 tok/s</text>
-      <text x="380.7" y="420.5" fill="#f0f6fc"><tspan font-weight="600" fill="#6cb6ff">93.4 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">100.6 pk (0.5 GiB)</tspan></text>
+      <text x="401.9" y="386.5" fill="#f0f6fc"><tspan font-weight="600" fill="#6cb6ff">119.9 tok/s</tspan><tspan dx="6" fill="#6e7681">&#183;</tspan><tspan dx="6" fill="#58a6ff">127.9 pk (0.5 GiB)</tspan></text>
+      <text x="392.6" y="420.5" fill="#c9d1d9">108.3 tok/s</text>
       <text x="373.2" y="454.5" fill="#c9d1d9">84.0 tok/s</text>
       <text x="362.8" y="488.5" fill="#c9d1d9">71.0 tok/s</text>
     </g>

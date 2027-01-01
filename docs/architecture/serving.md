@@ -177,6 +177,9 @@ tokens, and sends `EYIELD` when a request under half of that waits. The engine e
 groups under way and answers `ENC YIELDED <n>`; the server admits the other request and then sends the rest. A video's
 frames stay in RAM until its encode goes on.
 
+A picture weighs the prompt tokens its size makes, by the model's `image_tokens` (`INFO image_tokens_mp` for a megapixel, at most
+`image_tokens_most`), or 2,048 where the size is not known. A video weighs 32,768.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

@@ -55,6 +55,33 @@ class GivesWay(unittest.TestCase):
         self.assertEqual(seen, ["ENC /a /a.o /b /b.o /c /c.o /d /d.o", "EYIELD"])
         self.assertEqual(e.sent[2:], ["ENC /c /c.o /d /d.o"])
 
+    def test_pictures_weigh_the_tokens_of_their_size(self):
+        # four large pages (yielding mid-batch), ten small icons, and one unknown + one 1 MP image
+        for pixels, want_weights in (([8 << 20] * 4, [16384, 8192]), ([4096] * 10, [40]), ([0, 1 << 20], [3072])):
+            seen_weights = []
+            def answer(command, pix=pixels):
+                if command == "EYIELD":
+                    return ["ENC OK 5 1 1 9", "ENC OK 6 1 1 9", "ENC YIELDED 2"]
+                n = len(command.split()) // 2
+                if len(pix) == 4 and n == 4:
+                    return None
+                return ["ENC OK 5 1 1 9"] * n
+            e = self.engine(answer)
+            e.info |= {"image_tokens_mp": 1024, "image_tokens_most": 4096}
+            orig_shorter = e._shorter_waiting
+            def record_weight(weight, room, wlist=seen_weights, orig=orig_shorter):
+                if not wlist or wlist[-1] != weight:
+                    wlist.append(weight)
+                return orig(weight, room)
+            e._shorter_waiting = record_weight
+            jobs = [(f"/{k}", f"/{k}.o") for k in range(len(pixels))]
+            if len(pixels) == 4:
+                self.beside(e, 100, lambda jobs=jobs, pix=pixels: e.encode_images(jobs, pixels=pix))
+            else:
+                e.encode_images(jobs, pixels=pixels)
+            with self.subTest(pixels=pixels):
+                self.assertEqual(seen_weights, want_weights)
+
     def test_a_video_goes_on_from_its_next_group(self):
         def answer(command):
             return ["ENC YIELDED 3"] if command == "EYIELD" else ["ENC OK 9 1 1 9 0.5"] if "from=3" in command else None
@@ -201,7 +228,7 @@ class TwoRequests(unittest.TestCase):
         go, sent = threading.Event(), []
 
         class Eng:
-            def encode_images(self, jobs):
+            def encode_images(self, jobs, **_):
                 data = [img.read_bytes() for img, _ in jobs]
                 sent.append(data)
                 if data == [b"a"]:

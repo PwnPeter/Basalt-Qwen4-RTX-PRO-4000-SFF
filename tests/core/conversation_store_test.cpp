@@ -935,6 +935,7 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, 0).tokens == 0);
         remove_dir(dir7);
     }
+    streaming_prefix_key_load_cases(dir + "-stream-prefix-keys", id);
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

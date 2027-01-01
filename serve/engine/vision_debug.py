@@ -81,7 +81,7 @@ def record_batch(keys, named, results, parsed):
                 note(None)
 
 
-def _image_size(data: bytes) -> tuple[int, int] | None:
+def image_size(data: bytes) -> tuple[int, int] | None:
     try:
         import io
         from PIL import Image
@@ -89,6 +89,9 @@ def _image_size(data: bytes) -> tuple[int, int] | None:
             return im.size[::-1] if im.format == "JPEG" and im.getexif().get(274) in (5, 6, 7, 8) else im.size
     except Exception:  # noqa: BLE001
         return None
+
+
+_image_size = image_size
 
 
 def image_debug_lines(n: int, data: bytes | None, info: ImageInfo | None, refused: bool = False) -> list[str]:

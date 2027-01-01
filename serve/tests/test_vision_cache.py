@@ -37,7 +37,7 @@ def carried(file) -> list:
 
 
 class Eng:
-    def encode_images(self, jobs):
+    def encode_images(self, jobs, **_):
         for img, out in jobs:
             out.write_bytes(self.rows(img.read_bytes()))
         return ["OK 7 2 2 5"] * len(jobs)
@@ -52,7 +52,7 @@ class RecordingEng(Eng):
     def __init__(self, seen: list):
         self.seen = seen
 
-    def encode_images(self, jobs):
+    def encode_images(self, jobs, **_):
         self.seen.extend(img.name for img, _ in jobs)
         return super().encode_images(jobs)
 
@@ -340,7 +340,7 @@ class VisionCache(BothPaths):
         class CachedEng(Eng):
             info = {"media_cache": 1}
 
-            def encode_images(self, jobs, *, register=False):
+            def encode_images(self, jobs, *, register=False, **_):
                 self.assert_registered = register
                 return [line + f" media=epoch:{i}" for i, line in enumerate(super().encode_images(jobs))]
 
@@ -362,7 +362,7 @@ class VisionCache(BothPaths):
         class CachedEng(Eng):
             info = {"media_cache": 1}
 
-            def encode_images(self, jobs, *, register=False):
+            def encode_images(self, jobs, *, register=False, **_):
                 return [line + " media=old:1" for line in super().encode_images(jobs)]
 
         v = EngineVision({"media_cache": True})

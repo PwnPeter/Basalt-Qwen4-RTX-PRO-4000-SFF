@@ -918,8 +918,10 @@ class EngineVision(Vision):
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+                sizes = [debug.image_size(datas[k]) or (0, 0) for k in todo]
+                more = {"register": True} if register else {}
                 with self._encoding(set(todo)):
-                    lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
+                    lines = self.engine.encode_images(jobs, pixels=[w * h for w, h in sizes], **more)
                 for k, (_, part), line in zip(todo, jobs, lines):
                     info = debug.encoded(line)
                     out = directory / f"{k}.sve"

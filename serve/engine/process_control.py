@@ -22,11 +22,12 @@ def _enc_path(path) -> str:
 
 
 class _GiveWay:
-    """An encode that may give way: the tokens that may still pass it (`room`), the video groups `done`, and
-    the control lines' epoch when it last gave them up."""
+    """An encode that may give way: the tokens it still has to encode (`weight`) and those that may still pass it
+    (`room`), the video groups `done`, and the control lines' epoch when it last gave them up."""
 
-    def __init__(self, room: int):
-        self.room, self.done, self.epoch = room, 0, None
+    def __init__(self, weight: int):
+        self.weight = self.room = weight
+        self.done, self.epoch = 0, None
 
 
 class WakeEvent(threading.Event):
@@ -427,21 +428,27 @@ class EngineControl:
 
     ENC_TIMEOUT_S = 300.0
     # What an encode weighs in the line for the control lines, in tokens to read: requests under half of it pass.
-    IMAGE_WEIGHT = 2048     # each picture still to encode
+    IMAGE_WEIGHT = 2048     # a picture of unknown size
     VIDEO_WEIGHT = 32768
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False,
+                      pixels: list | None = None) -> list[str]:
         """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
         `OK <n> <nx> <ny> <ms>` line per image. With batch slots the control lines are taken here, and given up between
-        images for much shorter requests that wait; without them the caller holds the service FIFO.
-        ValueError carries the engine's refusal."""
+        images for much shorter requests that wait; without them the caller holds the service FIFO. With `pixels`, each
+        picture weighs the prompt tokens its size makes (by INFO image_tokens_mp / image_tokens_most) rather than the
+        fixed IMAGE_WEIGHT fallback. ValueError carries the engine's refusal."""
         got: list[str] = []
-        way = _GiveWay(len(jobs) * self.IMAGE_WEIGHT)
+        rate, most = (int((self.info or {}).get(k) or 0) for k in ("image_tokens_mp", "image_tokens_most"))
+        pix = pixels if pixels is not None and len(pixels) == len(jobs) else [0] * len(jobs)
+        weights = [min(most, max(1, n * rate >> 20)) if n and rate and most else self.IMAGE_WEIGHT for n in pix]
+        way = _GiveWay(sum(weights))
         while len(got) < len(jobs):
             left = jobs[len(got):]
+            way.weight = sum(weights[len(got):])
             fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in left)
             word = "ENCM" if register else "ENC"
-            got += self._encode(f"{word} {fields}", len(left), "image", timeout, len(left) * self.IMAGE_WEIGHT, way)
+            got += self._encode(f"{word} {fields}", len(left), "image", timeout, way.weight, way)
         return got
 
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:

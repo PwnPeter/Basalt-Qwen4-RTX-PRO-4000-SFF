@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -713,7 +714,34 @@ void test_aggregate_inflight_byte_cap() {
         const bool eof_ok = (shared.used() == 0 && fb_calls.load() >= 1 &&
                              published[0] == 1 && published[1] == 1 && published[2] == 1);
 
-        // Mid-stream abort while blocked on saturated external budget releases 0 leaked bytes, and budget remains reusable.
+        // Mid-stream abort with ACTIVE reader-owned in-flight reservations: flip abort on the first
+        // acquire/publish after reader has already reserved & submitted reads, proving automatic drainage to 0.
+        std::atomic<bool> ab_active{false};
+        size_t observed_reader_inflight = 0;
+        std::vector<TestJob> active_abort_jobs;
+        for (int i = 0; i < 16; ++i) active_abort_jobs.push_back({fd, (uint64_t) i * 16384u, 16384u, nullptr});
+        (void) reader.run_coalesced(
+            active_abort_jobs.data(), (int) active_abort_jobs.size(), 8, pacer, ab_active,
+            [&](int j, bool) -> uint8_t* {
+                const size_t cur = shared.used();
+                if (cur > 0 && observed_reader_inflight == 0) {
+                    observed_reader_inflight = cur;
+                    ab_active.store(true, std::memory_order_release);
+                    shared.notify_all();
+                }
+                return slab + (size_t) (j % kRing) * kStride;
+            },
+            [&](int, const uint8_t*) {},
+            [&](int j, uint8_t* dst) -> const uint8_t* {
+                return basalt::platform::pread_all(fd, dst, active_abort_jobs[(size_t) j].bytes,
+                                                   active_abort_jobs[(size_t) j].off)
+                           ? dst
+                           : nullptr;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/65536u, &shared);
+        const bool active_abort_drained = (observed_reader_inflight > 0 && shared.used() == 0);
+
+        // Also test abort while blocked on a saturated external budget (wait_reserve exit).
         check(shared.try_reserve(32768u, 32768u, false), "inflight cap failure-path: saturate shared budget");
         std::atomic<bool> ab2{false};
         std::vector<TestJob> abort_jobs = {
@@ -739,7 +767,7 @@ void test_aggregate_inflight_byte_cap() {
         aborter.join();
         shared.release(32768u);
         // Verify budget is back to 0 and immediately reusable for a clean subsequent run.
-        const bool after_abort_zero = (shared.used() == 0);
+        const bool after_abort_zero = (active_abort_drained && shared.used() == 0);
         std::atomic<bool> ab3{false};
         std::vector<uint8_t> reuse_got;
         TestJob one_job{fd, 65536u, 16384u, nullptr};
@@ -755,7 +783,7 @@ void test_aggregate_inflight_byte_cap() {
                                reuse_got.size() == one_job.bytes &&
                                std::memcmp(reuse_got.data(), pattern.data() + one_job.off, one_job.bytes) == 0);
         check(eof_ok && reuse_ok,
-              "inflight cap E2E: short-EOF fallback and mid-stream abort drain reserved bytes to 0 and leave budget reusable");
+              "inflight cap E2E: short-EOF fallback, active-reservation abort, and blocked-wait abort drain to 0 and keep budget reusable");
     }
 
     reader.clear();

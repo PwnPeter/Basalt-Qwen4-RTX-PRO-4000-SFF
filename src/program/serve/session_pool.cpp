@@ -214,6 +214,10 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
     if (try_ram && !to_ram) {
         shed_park_pool();
+        if (conversations->retained_bytes() > 0) {
+            conversations->limit_reuse(0);
+            release_park_heap();
+        }
         to_ram = slot_park_fits(est, cks, merge_solo, 0, &tier_charge) &&
                  capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
     }

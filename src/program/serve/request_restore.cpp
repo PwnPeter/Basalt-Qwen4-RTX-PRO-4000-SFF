@@ -409,6 +409,11 @@ Flow Request::restore() {
         basalt::core::Admission why;
         bool admitted = runtime_.capture_admit(need, floor, &why);
         if (!admitted) {
+            if (why.check != basalt::core::AdmitCheck::NoTelemetry && runtime_.conversations &&
+                (runtime_.conversations->retained_bytes() > 0 || runtime_.conversations->prefault_bytes() > 0)) {
+                runtime_.conversations->limit_reuse(0);
+                runtime_.shed_park_pool();
+            }
             basalt::platform::ram_guard_reclaim_now();
             basalt::platform::release_free_heap();
             admitted = runtime_.capture_admit(need, floor, &why);

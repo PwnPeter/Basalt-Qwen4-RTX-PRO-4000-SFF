@@ -220,11 +220,13 @@ int vision(Context& context) {
         std::string verr;
         basalt::vision::Mmproj mp;
         if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr)) {
+        if (!verr.empty() || !mp.open_streaming(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }
         mp.release();
+        // One-shot startup heap trim after vision staging (never invoked on the serving loop).
+        basalt::platform::release_free_heap();
         const basalt::vision::Image gray{2048, 2048, std::vector<uint8_t>((size_t) 2048 * 2048 * 3, 128)};
         const basalt::vision::Geometry geo = vision_geometry();
         const basalt::vision::Size sz = basalt::vision::fit_size(gray.w, gray.h, geo);

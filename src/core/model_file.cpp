@@ -106,6 +106,161 @@ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err)
     return n == 0 || read_range_at(r, 0, out.data(), n, err);
 }
 
+ChunkedRangeReader::ChunkedRangeReader(FileRange range, size_t chunk_bytes)
+    : range_(std::move(range)),
+      chunk_bytes_(std::max<size_t>(chunk_bytes > 0 ? chunk_bytes : kDefaultChunk, 4096u)) {
+    constexpr size_t kAlign = 4096u;
+    if (chunk_bytes_ <= SIZE_MAX - (kAlign - 1)) chunk_bytes_ = (chunk_bytes_ + kAlign - 1) / kAlign * kAlign;
+}
+
+ChunkedRangeReader::~ChunkedRangeReader() { close(); }
+
+void ChunkedRangeReader::close() {
+    if (bounce_ != nullptr) {
+        platform::free_aligned(bounce_);
+        bounce_ = nullptr;
+        bounce_cap_ = 0;
+    }
+    if (direct_fd_ >= 0) {
+        platform::close_fd(direct_fd_);
+        direct_fd_ = -1;
+    }
+    if (owns_buffered_fd_ && buffered_fd_ >= 0) {
+        platform::close_fd(buffered_fd_);
+    }
+    buffered_fd_ = -1;
+    owns_buffered_fd_ = false;
+    opened_ = false;
+}
+
+bool ChunkedRangeReader::ensure_buffered_fd(std::string& err) {
+    if (buffered_fd_ >= 0) return true;
+    if (range_.file) {
+        buffered_fd_ = range_.file->fd();
+        owns_buffered_fd_ = false;
+        return buffered_fd_ >= 0;
+    }
+    buffered_fd_ = platform::open_fd_utf8(range_.path);
+    if (buffered_fd_ < 0) {
+        err = "cannot open " + range_.path;
+        return false;
+    }
+    owns_buffered_fd_ = true;
+    return true;
+}
+
+bool ChunkedRangeReader::ensure_open(std::string& err) {
+    if (opened_) return true;
+    opened_ = true;
+    direct_fd_ = range_.file ? platform::open_unbuffered(range_.file->fd()) : platform::open_unbuffered(range_.path);
+    if (direct_fd_ >= 0) return true;
+    return ensure_buffered_fd(err);
+}
+
+bool ChunkedRangeReader::ensure_bounce(std::string& err) {
+    constexpr size_t kAlign = 4096u;
+    const size_t need = chunk_bytes_ + 2 * kAlign;
+    if (bounce_ != nullptr && bounce_cap_ >= need) return true;
+    if (bounce_ != nullptr) {
+        platform::free_aligned(bounce_);
+        bounce_ = nullptr;
+        bounce_cap_ = 0;
+    }
+    bounce_ = platform::alloc_aligned(need, kAlign);
+    if (bounce_ == nullptr) {
+        err = "out of host memory for chunked section read";
+        return false;
+    }
+    bounce_cap_ = need;
+    return true;
+}
+
+bool ChunkedRangeReader::stream_buffered(uint64_t abs_pos, uint64_t n,
+                                         const std::function<bool(const uint8_t*, size_t)>& fn, std::string& err) {
+    if (!ensure_buffered_fd(err) || !ensure_bounce(err)) return false;
+    for (uint64_t done = 0; done < n;) {
+        const size_t len = (size_t) std::min<uint64_t>(chunk_bytes_, n - done);
+        const uint64_t pos = abs_pos + done;
+        if (!platform::pread_all(buffered_fd_, bounce_, len, pos)) {
+            err = "short read from " + range_.path;
+            return false;
+        }
+        platform::advise_dontneed(buffered_fd_, pos, len);
+        if (!fn(static_cast<const uint8_t*>(bounce_), len)) return false;
+        done += len;
+    }
+    return true;
+}
+
+bool ChunkedRangeReader::stream(uint64_t off, uint64_t n, const std::function<bool(const uint8_t*, size_t)>& fn,
+                                std::string& err) {
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    constexpr uint64_t kAlign = 4096u;
+    if (range_.held) {
+        if (off > range_.held->size() || n > range_.held->size() - off) {
+            err = "read past the end of " + range_.path;
+            return false;
+        }
+        for (uint64_t done = 0; done < n;) {
+            const size_t len = (size_t) std::min<uint64_t>(chunk_bytes_, n - done);
+            if (!fn(range_.held->data() + off + done, len)) return false;
+            done += len;
+        }
+        return true;
+    }
+    if (range_.bytes != 0 && (off > range_.bytes || n > range_.bytes - off)) {
+        err = "read past the end of a section of " + range_.path;
+        return false;
+    }
+    if (off > kMaxU64 - range_.offset || n > kMaxU64 - (range_.offset + off)) {
+        err = "read offset overflows in " + range_.path;
+        return false;
+    }
+    if (n == 0) return true;
+    if (!ensure_open(err) || !ensure_bounce(err)) return false;
+
+    const uint64_t abs_start = range_.offset + off;
+    if (direct_fd_ < 0) return stream_buffered(abs_start, n, fn, err);
+
+    for (uint64_t done = 0; done < n;) {
+        const uint64_t pos = abs_start + done;
+        const size_t len = (size_t) std::min<uint64_t>(chunk_bytes_, n - done);
+        if (pos + len > kMaxU64 - (kAlign - 1)) {
+            return stream_buffered(pos, n - done, fn, err);
+        }
+        const uint64_t a0 = pos - pos % kAlign;
+        const uint64_t a1 = (pos + len + kAlign - 1) / kAlign * kAlign;
+        const uint64_t need = (pos - a0) + len;
+        uint64_t got = 0;
+        while (got < need) {
+            const int64_t r = platform::pread(direct_fd_, static_cast<uint8_t*>(bounce_) + got,
+                                              (size_t) (a1 - a0 - got), a0 + got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (uint64_t) r;
+        }
+        if (got < need) {
+            // Unbuffered read failed or hit FS alignment/EOF edge: switch cleanly to buffered fallback for remainder.
+            platform::close_fd(direct_fd_);
+            direct_fd_ = -1;
+            return stream_buffered(pos, n - done, fn, err);
+        }
+        if (!fn(static_cast<const uint8_t*>(bounce_) + (pos - a0), len)) return false;
+        done += len;
+    }
+    return true;
+}
+
+bool ChunkedRangeReader::read_into(uint64_t off, void* dst, uint64_t n, std::string& err) {
+    if (n == 0) return true;
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    return stream(off, n, [&](const uint8_t* data, size_t len) {
+        std::memcpy(out, data, len);
+        out += len;
+        return true;
+    }, err);
+}
+
 // ================================ JSON ================================
 
 const Json* Json::get(const std::string& key) const {

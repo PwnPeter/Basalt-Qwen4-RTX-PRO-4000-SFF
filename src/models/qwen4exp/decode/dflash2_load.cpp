@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -167,6 +168,36 @@ bool Dflash2Drafter::map_selector_codebooks(const uint16_t* pred, const uint16_t
     return true;
 }
 
+bool Dflash2Drafter::map_selector_codebooks_from(ChunkedRangeReader& reader, uint64_t pred_off, uint64_t succ_off,
+                                                 size_t bytes, std::string& err) {
+    void* pred_device = nullptr;
+    void* succ_device = nullptr;
+    auto map = [&](void*& host, void*& device) {
+        void* block = nullptr;
+        if (cudaHostAlloc(&block, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+        host = block;
+        return cudaHostGetDevicePointer(&device, host, 0) == cudaSuccess;
+    };
+    void* pred_host = nullptr;
+    void* succ_host = nullptr;
+    if (!map(pred_host, pred_device) || !map(succ_host, succ_device)) {
+        (void) cudaGetLastError();
+        if (pred_host) cudaFreeHost(pred_host);
+        if (succ_host) cudaFreeHost(succ_host);
+        return false;
+    }
+    if (!reader.read_into(pred_off, pred_host, bytes, err) || !reader.read_into(succ_off, succ_host, bytes, err)) {
+        cudaFreeHost(pred_host);
+        cudaFreeHost(succ_host);
+        return false;
+    }
+    pred_host_ = pred_host;
+    succ_host_ = succ_host;
+    pred_all_ = static_cast<const uint16_t*>(pred_device);
+    succ_all_ = static_cast<const uint16_t*>(succ_device);
+    return true;
+}
+
 bool Dflash2Drafter::release_selector_pins() {
     if (!pred_host_ || !succ_host_) return false;
     const size_t bytes = (size_t) sel_rows_ * c_.rank * sizeof(uint16_t);
@@ -223,8 +254,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     n_embd_ = g.n_embd;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
-    std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    // Stream the section in bounded unbuffered chunks (<= 8 MiB host bounce) instead of reading the entire drafter
+    // section into anonymous host heap, preventing transient RSS spikes from evicting hot OS page cache under tight
+    // host RAM budgets (e.g. 0.5 GiB MXFP8 SSD coexistence).
+    ChunkedRangeReader reader(section);
     bool ok = true;
     // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
     auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
@@ -260,8 +293,6 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const uint64_t table_bytes = (uint64_t) sel_rows_ * c_.rank * 2;
     uint64_t pred_off = 0, succ_off = 0;
     if (!find(pred_name, sel_rows_ * c_.rank, pred_off) || !find(succ_name, sel_rows_ * c_.rank, succ_off)) return false;
-    const auto* pred_data = reinterpret_cast<const uint16_t*>(host.data() + pred_off);
-    const auto* succ_data = reinterpret_cast<const uint16_t*>(host.data() + succ_off);
     const uint64_t cut[2] = {std::min(pred_off, succ_off), std::max(pred_off, succ_off)};   // in the section's order
     std::vector<int32_t> listed;
     // the shortlist keeps the device offsets past each cut aligned, and takes codebooks that do not overlap
@@ -269,7 +300,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                      table_bytes % 256 == 0 && cut[0] + table_bytes <= cut[1];
     if (shortlist) {
         if (!dflash2_read_list(vocab_, sel_rows_, c_.top_k, listed, err)) return false;
-        if (!map_selector_codebooks(pred_data, succ_data, table_bytes)) {
+        std::string map_err;
+        if (!map_selector_codebooks_from(reader, pred_off, succ_off, table_bytes, map_err)) {
+            if (!map_err.empty()) { err = std::move(map_err); return false; }
             basalt::log::warn("basalt dflash2", "selector codebooks could not be mapped; using device tables");
             shortlist = false;
         }
@@ -284,13 +317,26 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             if (shortlist && off < c + table_bytes && c < off + bytes) return true;
         return false;
     };
-    {   // the section's bytes to the device, less the cut codebooks
+    {   // stream the section's bytes to the device in bounded chunks, less the cut codebooks
         w_ = (uint8_t*) dev(section.bytes - (shortlist ? 2 * table_bytes : 0), ok);
         const uint64_t from[3] = {0, cut[0] + table_bytes, cut[1] + table_bytes};
         const uint64_t to[3] = {cut[0], cut[1], section.bytes};
         for (int k = 0; ok && k < (shortlist ? 3 : 1); ++k) {
             const uint64_t a = shortlist ? from[k] : 0, z = shortlist ? to[k] : section.bytes;
-            ok = cudaMemcpy(w_ + dev_off(a), host.data() + a, z - a, cudaMemcpyHostToDevice) == cudaSuccess;
+            uint64_t dst_pos = dev_off(a);
+            std::string io_err;
+            const bool streamed = reader.stream(a, z - a, [&](const uint8_t* data, size_t len) {
+                if (cudaMemcpy(w_ + dst_pos, data, len, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    ok = false;
+                    return false;
+                }
+                dst_pos += len;
+                return true;
+            }, io_err);
+            if (!streamed) {
+                if (!io_err.empty()) { err = std::move(io_err); return false; }
+                ok = false;
+            }
         }
         if (!ok) { err = "dflash2: the weights do not fit on the device"; return false; }
     }
@@ -299,14 +345,17 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         if (in_cut(off, bytes)) { err = "dflash2: tensor " + name + " overlaps the selector's codebooks"; return nullptr; }
         return w_ + dev_off(off);
     };
+    std::vector<uint16_t> bf16_tmp;
+    std::vector<float> f32_tmp;
     auto f32 = [&](const std::string& name, int64_t elems) -> float* {
         uint64_t off = 0;
-        if (!find(name, elems, off)) return nullptr;
-        std::vector<float> v((size_t) elems);
-        const uint16_t* src = (const uint16_t*) (host.data() + off);
-        for (int64_t i = 0; i < elems; ++i) v[(size_t) i] = kernels::f32_from_bf16(src[i]);
+        if (!err.empty() || !find(name, elems, off)) return nullptr;
+        bf16_tmp.resize((size_t) elems);
+        if (!reader.read_into(off, bf16_tmp.data(), (uint64_t) elems * sizeof(uint16_t), err)) return nullptr;
+        f32_tmp.resize((size_t) elems);
+        for (int64_t i = 0; i < elems; ++i) f32_tmp[(size_t) i] = kernels::f32_from_bf16(bf16_tmp[(size_t) i]);
         float* d = (float*) dev((size_t) elems * 4, ok);
-        if (!ok || cudaMemcpy(d, v.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!ok || cudaMemcpy(d, f32_tmp.data(), (size_t) elems * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "dflash2: out of device memory";
             return nullptr;
         }
@@ -363,7 +412,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (!shortlist) {
         pred_ = (const uint16_t*) (w_ + pred_off);
         succ_ = (const uint16_t*) (w_ + succ_off);
-    } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
+    } else if (!shortlist_selector(static_cast<const uint16_t*>(pred_host_),
+                                   static_cast<const uint16_t*>(succ_host_), listed, err)) {
         return false;
     }
     L_.resize((size_t) c_.layers);
@@ -392,8 +442,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (q8_tmp) cudaFree(q8_tmp);
     if (!err.empty()) return false;
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
-    host.clear();
-    host.shrink_to_fit();
+    bf16_tmp.clear();
+    bf16_tmp.shrink_to_fit();
+    f32_tmp.clear();
+    f32_tmp.shrink_to_fit();
+    reader.close();
     cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
@@ -570,6 +623,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     df_batch_graph_on_ = basalt::core::exp_flag("df_batch_graph", 1) != 0;
+    // One-shot startup heap trim after drafter load (never invoked on the serving loop).
+    basalt::platform::release_free_heap();
     return true;
 }
 }  // namespace basalt::core

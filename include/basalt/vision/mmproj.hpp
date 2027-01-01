@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,7 +19,8 @@ struct TensorRef {
     std::string name;
     uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
-    const void* data = nullptr;
+    const void* data = nullptr;      ///< non-null in eager `open()` mode; null in `open_streaming()` mode
+    uint64_t file_offset = 0;        ///< byte offset inside the opened FileRange
     size_t bytes = 0;
     int64_t elems() const { int64_t n = 1; for (int64_t d : ne) n *= d; return n; }
 };
@@ -43,6 +45,18 @@ public:
     /// with `err` otherwise.
     bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
 
+    /// Opens the projector GGUF in bounded-chunk streaming mode: parses only the GGUF header into RAM and streams
+    /// individual tensors via `read_tensor()` through a single <= `chunk_bytes` unbuffered bounce buffer, avoiding a
+    /// duplicate full-projector host heap allocation when staging directly into GPU/pinned buffers.
+    bool open_streaming(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger",
+                        size_t chunk_bytes = core::ChunkedRangeReader::kDefaultChunk);
+
+    /// Copies tensor `t`'s bytes into `dst` (memcpy in eager mode, bounded chunk read in streaming mode).
+    bool read_tensor(const TensorRef& t, void* dst, std::string& err) const;
+
+    /// True when opened via `open_streaming()` (tensors read on demand; `TensorRef::data` is null).
+    bool streaming() const { return stream_reader_ != nullptr && map_ == nullptr; }
+
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();
 
@@ -55,9 +69,13 @@ public:
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
 
 private:
+    bool parse_header(const uint8_t* base, size_t avail_bytes, size_t total_size, const std::string& path,
+                      const char* projector, bool bind_data_ptrs, std::string& err, bool& need_more);
+
     void* map_ = nullptr;
     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
+    std::unique_ptr<core::ChunkedRangeReader> stream_reader_;   ///< bounded-chunk backing in `open_streaming()` mode
     size_t size_ = 0;
     Hparams hp_;
     std::string projector_;

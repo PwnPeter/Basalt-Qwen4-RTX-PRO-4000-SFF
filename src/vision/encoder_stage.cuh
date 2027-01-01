@@ -71,9 +71,15 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     std::string er;
     bool ok = true;
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
+        if (!ok) return;
         const auto* t = m.need(n, type, count, er);
-        if (!t) { ok = false; return; }
-        std::memcpy(image + off, t->data, (size_t) count * esize);
+        if (!t || t->bytes != (size_t) count * esize || !m.read_tensor(*t, image + off, er)) { ok = false; return; }
+    };
+    auto read_f32_vec = [&](const std::string& n, int64_t count, std::vector<float>& dst) -> bool {
+        const auto* t = m.need(n, 0, count, er);
+        if (!t) return false;
+        dst.resize((size_t) count);
+        return m.read_tensor(*t, dst.data(), er);
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
     auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
@@ -81,17 +87,17 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
         f32(o_wpatch, "v.patch_embd.weight", (int64_t) E * 768);
         f32(o_newline, "v.image_newline", proj);
     } else {
-        const auto* w0 = m.need("v.patch_embd.weight", 0, (int64_t) E * 768, er);
-        const auto* w1 = m.need("v.patch_embd.weight.1", 0, (int64_t) E * 768, er);
-        if (w0 && w1) {
+        std::vector<float> w0, w1;
+        if (read_f32_vec("v.patch_embd.weight", (int64_t) E * 768, w0) &&
+            read_f32_vec("v.patch_embd.weight.1", (int64_t) E * 768, w1)) {
             float* w = (float*) (image + o_wpatch);
-            for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = ((const float*) w0->data)[i] + ((const float*) w1->data)[i];
+            for (size_t i = 0; i < (size_t) E * 768; ++i) w[i] = w0[i] + w1[i];
             // a video group's taps apart: per channel, tap 0's 256 weights then tap 1's
             float* w2 = (float*) (image + o_wpatch2);
             for (size_t e = 0; e < (size_t) E; ++e)
                 for (size_t c = 0; c < 3; ++c) {
-                    std::memcpy(w2 + e * 1536 + c * 512, (const float*) w0->data + e * 768 + c * 256, 256 * sizeof(float));
-                    std::memcpy(w2 + e * 1536 + c * 512 + 256, (const float*) w1->data + e * 768 + c * 256, 256 * sizeof(float));
+                    std::memcpy(w2 + e * 1536 + c * 512, w0.data() + e * 768 + c * 256, 256 * sizeof(float));
+                    std::memcpy(w2 + e * 1536 + c * 512 + 256, w1.data() + e * 768 + c * 256, 256 * sizeof(float));
                 }
         } else ok = false;
     }
@@ -174,23 +180,31 @@ inline bool CudaEncoder::Impl::stage_cls(const Mmproj& m, bool pinned, std::stri
     std::string er;
     bool ok = true;
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
+        if (!ok) return;
         const auto* t = m.need(n, type, count, er);
-        if (!t) { ok = false; return; }
-        std::memcpy(image + off, t->data, (size_t) count * esize);
+        if (!t || t->bytes != (size_t) count * esize || !m.read_tensor(*t, image + off, er)) { ok = false; return; }
+    };
+    auto read_f32_vec = [&](const std::string& n, int64_t count, std::vector<float>& dst) -> bool {
+        const auto* t = m.need(n, 0, count, er);
+        if (!t) return false;
+        dst.resize((size_t) count);
+        return m.read_tensor(*t, dst.data(), er);
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
     auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
-    if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
-        uint16_t* d = (uint16_t*) (image + o_wpatch16);
-        for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
-    } else ok = false;
+    {
+        std::vector<float> w;
+        if (read_f32_vec("v.patch_embd.weight", (int64_t) E * PV, w)) {   // [E][3][patch][patch]: channel, row, column
+            uint16_t* d = (uint16_t*) (image + o_wpatch16);
+            for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(w[(size_t) i]);
+        } else ok = false;
+    }
     f32(o_pos, "v.position_embd.weight", (int64_t) E * edge * edge);
     {
-        const auto* a = m.need("v.class_embd", 0, E, er);
-        const auto* b = m.need("v.class_position_embd.weight", 0, E, er);
-        if (a && b) {
+        std::vector<float> a, b;
+        if (ok && read_f32_vec("v.class_embd", E, a) && read_f32_vec("v.class_position_embd.weight", E, b)) {
             float* d = (float*) (image + o_cls);
-            for (int i = 0; i < E; ++i) d[i] = ((const float*) a->data)[i] + ((const float*) b->data)[i];
+            for (int i = 0; i < E; ++i) d[i] = a[(size_t) i] + b[(size_t) i];
         } else ok = false;
     }
     f32(o_postw, "v.pre_ln.weight", E);
@@ -254,16 +268,20 @@ inline bool CudaEncoder::Impl::stage_pool(const Mmproj& m, bool pinned, std::str
     std::string er;
     bool ok = true;
     auto put = [&](size_t off, const std::string& n, uint32_t type, int64_t count, size_t esize) {
+        if (!ok) return;
         const auto* t = m.need(n, type, count, er);
-        if (!t) { ok = false; return; }
-        std::memcpy(image + off, t->data, (size_t) count * esize);
+        if (!t || t->bytes != (size_t) count * esize || !m.read_tensor(*t, image + off, er)) { ok = false; return; }
     };
     auto f32 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 0, c, 4); };
     auto b16 = [&](size_t off, const std::string& n, int64_t c) { put(off, n, 30, c, 2); };
-    if (const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er)) {   // [E][3][patch][patch]: channel, row, column
-        uint16_t* d = (uint16_t*) (image + o_wpatch16);
-        for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(((const float*) w->data)[i]);
-    } else ok = false;
+    {
+        const auto* w = m.need("v.patch_embd.weight", 0, (int64_t) E * PV, er);
+        std::vector<float> buf;
+        if (w && (buf.resize((size_t) E * PV), m.read_tensor(*w, buf.data(), er))) {   // [E][3][patch][patch]: channel, row, column
+            uint16_t* d = (uint16_t*) (image + o_wpatch16);
+            for (int64_t i = 0; i < (int64_t) E * PV; ++i) d[i] = hy4::bf16_of(buf[(size_t) i]);
+        } else ok = false;
+    }
     f32(o_pos, "v.position_embd.weight", (int64_t) 2 * tables * E);
     f32(o_stdb, "v.std_bias", E);
     f32(o_stds, "v.std_scale", E);

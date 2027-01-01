@@ -29,7 +29,13 @@ inline float unbf16(uint16_t b) {
 inline bool merge_matrix(const Mmproj& m, int E, uint16_t* dst, std::string& err) {
     const TensorRef* w = m.need("mm.0.weight", 0, (int64_t) 4 * E * 4 * E, err);
     if (!w) return false;
-    const float* s = (const float*) w->data;
+    std::vector<float> buf;
+    const float* s = static_cast<const float*>(w->data);
+    if (s == nullptr) {
+        buf.resize((size_t) 4 * E * 4 * E);
+        if (!m.read_tensor(*w, buf.data(), err)) return false;
+        s = buf.data();
+    }
     for (int64_t o = 0; o < 4 * E; ++o)
         for (int c = 0; c < E; ++c)
             for (int p = 0; p < 4; ++p) dst[o * 4 * E + (int64_t) p * E + c] = bf16_of(s[(o * E + c) * 4 + p]);
@@ -40,7 +46,13 @@ inline bool merge_matrix(const Mmproj& m, int E, uint16_t* dst, std::string& err
 inline bool out_matrix(const Mmproj& m, int E, int proj, uint16_t* dst, std::string& err) {
     const TensorRef* w = m.need("mm.2.weight", 0, (int64_t) 4 * E * proj, err);
     if (!w) return false;
-    const float* s = (const float*) w->data;
+    std::vector<float> buf;
+    const float* s = static_cast<const float*>(w->data);
+    if (s == nullptr) {
+        buf.resize((size_t) 4 * E * proj);
+        if (!m.read_tensor(*w, buf.data(), err)) return false;
+        s = buf.data();
+    }
     for (int64_t i = 0; i < (int64_t) 4 * E * proj; ++i) dst[i] = bf16_of(s[i]);
     return true;
 }

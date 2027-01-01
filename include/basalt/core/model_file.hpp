@@ -59,6 +59,48 @@ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err)
 /// Reads `n` bytes at `off` inside the range into `dst` (bounds-checked against a bounded range).
 bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std::string& err);
 
+/// Bounded-chunk unbuffered/held streaming reader for large model sections (e.g. DFlash-2, vision mmproj).
+/// Reuses one unbuffered descriptor and one page-aligned bounce buffer (<= `chunk_bytes + 8 KiB`) across all reads so
+/// loading large sections never allocates a full-section host heap copy or evicts hot OS page cache.
+class ChunkedRangeReader {
+public:
+    static constexpr size_t kDefaultChunk = 8u << 20;
+
+    explicit ChunkedRangeReader(FileRange range, size_t chunk_bytes = kDefaultChunk);
+    ~ChunkedRangeReader();
+    ChunkedRangeReader(const ChunkedRangeReader&) = delete;
+    ChunkedRangeReader& operator=(const ChunkedRangeReader&) = delete;
+
+    /// Releases the aligned bounce buffer and any descriptors opened by this reader.
+    void close();
+
+    /// Streams `n` bytes starting at `off` within the range in bounded slices (<= `chunk_bytes()`), invoking
+    /// `fn(data, len)` for each slice. Stops immediately and returns false if `fn` returns false (caller sets `err`).
+    bool stream(uint64_t off, uint64_t n, const std::function<bool(const uint8_t*, size_t)>& fn, std::string& err);
+
+    /// Reads `n` bytes at `off` within the range directly into `dst` using bounded chunks.
+    bool read_into(uint64_t off, void* dst, uint64_t n, std::string& err);
+
+    size_t chunk_bytes() const { return chunk_bytes_; }
+    bool using_direct() const { return direct_fd_ >= 0; }
+
+private:
+    bool ensure_open(std::string& err);
+    bool ensure_buffered_fd(std::string& err);
+    bool ensure_bounce(std::string& err);
+    bool stream_buffered(uint64_t abs_pos, uint64_t n, const std::function<bool(const uint8_t*, size_t)>& fn,
+                         std::string& err);
+
+    FileRange range_;
+    size_t chunk_bytes_ = kDefaultChunk;
+    bool opened_ = false;
+    int direct_fd_ = -1;
+    int buffered_fd_ = -1;
+    bool owns_buffered_fd_ = false;
+    void* bounce_ = nullptr;
+    size_t bounce_cap_ = 0;
+};
+
 /// A parsed JSON value.  Integers keep their exact value; an array keeps its first `kJsonArrayKeep` items and its
 /// full length in `count` (the source GGUF's tokenizer arrays are large and nothing reads past a sample).
 struct Json {

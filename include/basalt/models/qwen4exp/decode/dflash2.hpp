@@ -348,6 +348,8 @@ private:
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
     bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
+    bool map_selector_codebooks_from(ChunkedRangeReader& reader, uint64_t pred_off, uint64_t succ_off, size_t bytes,
+                                     std::string& err);
     bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                             std::string& err);
     float *hidden_norm_ = nullptr, *norm_ = nullptr;

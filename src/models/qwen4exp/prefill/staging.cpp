@@ -143,6 +143,7 @@ void Stager::work(int tid) {
         bool use_direct = false;
         int inflight = kIoThreads;
         size_t burst_cap = SIZE_MAX;
+        size_t inflight_bytes_cap = PrefillDirectReader::kDefaultMaxInflightBytes;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [&] { return quit || gen != seen; });
@@ -152,6 +153,7 @@ void Stager::work(int tid) {
             use_direct = main_use_direct_;
             inflight = direct_inflight_;
             burst_cap = direct_burst_bytes_;
+            inflight_bytes_cap = direct_inflight_bytes_;
         }
         // File-backed SSD streaming: worker 0 drives an async DirectFile (io_uring fixed-file + multi-shard)
         // sliding window without mutex contention or thread-per-read blocking; other workers stay parked.
@@ -197,7 +199,8 @@ void Stager::work(int tid) {
                             span_end_[(size_t) b] = end_j;
                             span_done_[(size_t) b] = 0;
                         }
-                    });
+                    },
+                    inflight_bytes_cap, &shared_prefill_inflight_budget());
             }
             if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) active.notify_all();
             continue;
@@ -231,6 +234,7 @@ void Stager::work_prefetch(int tid) {
         bool use_direct = false;
         int inflight = 8;
         size_t burst_cap = SIZE_MAX;
+        size_t inflight_bytes_cap = PrefillDirectReader::kDefaultMaxInflightBytes;
         {
             std::unique_lock<std::mutex> lk(pre_mu);
             pre_cv.wait(lk, [&] { return pre_quit || pre_gen != pre_seen; });
@@ -239,6 +243,7 @@ void Stager::work_prefetch(int tid) {
             use_direct = pre_use_direct_;
             inflight = pre_direct_inflight_;
             burst_cap = pre_direct_burst_bytes_;
+            inflight_bytes_cap = pre_direct_inflight_bytes_;
         }
         if (use_direct) {
             if (tid != 0) continue;
@@ -265,7 +270,7 @@ void Stager::work_prefetch(int tid) {
                     [&](int p, uint8_t* dst) -> const uint8_t* {
                         return read_job(pre_jobs[(size_t) p], dst, p, /*allow_ahead=*/false);
                     },
-                    burst_cap);
+                    burst_cap, inflight_bytes_cap, &shared_prefill_inflight_budget());
             }
             if (pre_active.fetch_sub(1, std::memory_order_acq_rel) == 1) pre_active.notify_all();
             continue;
@@ -337,6 +342,7 @@ void Stager::start(std::vector<Job>&& js) {
     main_use_direct_ = any_file;
     direct_inflight_ = std::clamp(io_cfg.max_io_threads, 1, std::min(active_ring, PrefillDirectReader::kMaxInflight));
     direct_burst_bytes_ = io_cfg.active() ? io_cfg.burst_bytes : SIZE_MAX;
+    direct_inflight_bytes_ = prefill_max_inflight_bytes();
     main_abort.store(false, std::memory_order_relaxed);
     // Async DirectFile drives full NVMe queue depth from worker 0; RAM memcpy scales with `init_threads_`.
     const size_t want_threads = any_file ? size_t{1} : std::min(jobs.size(), (size_t) init_threads_);
@@ -385,6 +391,7 @@ cudaError_t Stager::issued_one(int j, cudaStream_t copy) {
 void Stager::finish() {
     head.exchange((uint64_t) gen << 32, std::memory_order_acq_rel);   // acquire every successful claim
     main_abort.store(true, std::memory_order_release);
+    shared_prefill_inflight_budget().notify_all();
     ring.cancel();
     for (;;) {
         const int a = active.load(std::memory_order_acquire);
@@ -417,6 +424,7 @@ void Stager::start_prefetch(std::vector<Job>&& js) {
         (int) prefetch_threads(pre_jobs.size(), any_file, std::min(io_cfg.max_io_threads, 8), init_threads_),
         1, PrefillDirectReader::kMaxInflight);
     pre_direct_burst_bytes_ = io_cfg.active() ? io_cfg.burst_bytes : SIZE_MAX;
+    pre_direct_inflight_bytes_ = prefill_max_inflight_bytes();
     const size_t want_pre = any_file
         ? size_t{1}
         : prefetch_threads(pre_jobs.size(), false, io_cfg.max_io_threads, init_threads_);
@@ -445,6 +453,7 @@ cudaError_t Stager::issued_prefetch(int slot, cudaStream_t copy) {
 void Stager::finish_prefetch() {
     pre_head.exchange((uint64_t) pre_gen << 32, std::memory_order_acq_rel);
     pre_abort.store(true, std::memory_order_release);
+    shared_prefill_inflight_budget().notify_all();
     for (;;) {
         const int a = pre_active.load(std::memory_order_acquire);
         if (a == 0) break;

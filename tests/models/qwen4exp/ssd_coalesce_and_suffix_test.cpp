@@ -484,6 +484,195 @@ void test_doorbell_fire_layer_invariant() {
           "doorbell invariant: df_taps_fire_layer always fires at final layer (le - 1), never mid-window");
 }
 
+void test_aggregate_inflight_byte_cap() {
+    using basalt::prefill::detail::PrefillDirectReader;
+    using basalt::prefill::detail::PrefillInflightBudget;
+    using basalt::prefill::detail::kDefaultPrefillMaxInflightBytes;
+    using basalt::prefill::detail::resolve_prefill_max_inflight_bytes;
+
+    // 1. Runtime sweep env parser (`BASALT_SSD_PREFILL_MAX_INFLIGHT_MIB`) — default ON at 96 MiB.
+    check(kDefaultPrefillMaxInflightBytes == (96u << 20), "inflight cap: default ON is conservative 96 MiB");
+    check(resolve_prefill_max_inflight_bytes(nullptr) == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("") == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("   ") == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("-16") == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("96mib") == (96u << 20),
+          "inflight cap: unset/empty/invalid env values fall back safely to 96 MiB default");
+    check(resolve_prefill_max_inflight_bytes("0") == SIZE_MAX &&
+              resolve_prefill_max_inflight_bytes("unlimited") == SIZE_MAX &&
+              resolve_prefill_max_inflight_bytes(" UNLIMITED ") == SIZE_MAX &&
+              resolve_prefill_max_inflight_bytes("off") == SIZE_MAX &&
+              resolve_prefill_max_inflight_bytes("none") == SIZE_MAX,
+          "inflight cap: 0/unlimited/off/none resolve to SIZE_MAX for sweep qualification");
+    check(resolve_prefill_max_inflight_bytes("32") == (size_t{32} << 20) &&
+              resolve_prefill_max_inflight_bytes("64") == (size_t{64} << 20) &&
+              resolve_prefill_max_inflight_bytes("80") == (size_t{80} << 20) &&
+              resolve_prefill_max_inflight_bytes("96") == (size_t{96} << 20) &&
+              resolve_prefill_max_inflight_bytes(" 128 ") == (size_t{128} << 20) &&
+              resolve_prefill_max_inflight_bytes("999999") == (size_t{4096} << 20),
+          "inflight cap: sweep values 32/64/80/96/128 MiB and upper clamp parse deterministically");
+
+    // 2. PrefillInflightBudget reserve/oversized/release/abort unit checks.
+    {
+        PrefillInflightBudget b;
+        check(b.try_reserve(32768, 49152, false) && b.used() == 32768 && !b.try_reserve(32768, 49152, false),
+              "inflight budget: rejects reservation exceeding aggregate cap");
+        check(!b.try_reserve(65536, 49152, true),
+              "inflight budget: oversized request waits until aggregate in-flight drains to 0");
+        b.release(32768);
+        check(b.used() == 0 && b.try_reserve(65536, 49152, true) && b.used() == 65536,
+              "inflight budget: allows oversized single request once aggregate in-flight is 0");
+        b.release(65536);
+        check(b.used() == 0, "inflight budget: releases cleanly back to 0");
+
+        // Blocked wait_reserve wakes cleanly on abort without deadlock.
+        check(b.try_reserve(49152, 49152, false), "inflight budget: saturate before abort test");
+        std::atomic<bool> ab{false};
+        std::atomic<bool> res{true};
+        std::thread waiter([&] { res.store(b.wait_reserve(16384, 49152, false, ab)); });
+        ab.store(true, std::memory_order_release);
+        b.notify_all();
+        waiter.join();
+        b.release(49152);
+        check(!res.load() && b.used() == 0, "inflight budget: wait_reserve exits cleanly on abort with 0 leaked bytes");
+    }
+
+#if !defined(_WIN32)
+    // 3. Real-file PrefillDirectReader aggregate byte ceiling, oversized progress, shared multi-lane cap & abort leak check.
+    using basalt::prefill::IoBudgetConfig;
+    using basalt::prefill::IoBudgetPacer;
+    constexpr size_t kFileBytes = 1u << 20;
+    std::vector<uint8_t> pattern(kFileBytes);
+    for (size_t i = 0; i < kFileBytes; ++i)
+        pattern[i] = (uint8_t) ((i * 73u + (i >> 7) * 29u + 11u) & 0xffu);
+
+    char tmpl[] = "/tmp/basalt_inflight_cap_XXXXXX";
+    const int fd = ::mkstemp(tmpl);
+    check(fd >= 0, "inflight cap E2E: create temp fixture");
+    if (fd < 0) return;
+    ::unlink(tmpl);
+    size_t written = 0;
+    while (written < kFileBytes) {
+        const ssize_t w = ::write(fd, pattern.data() + written, kFileBytes - written);
+        if (w <= 0) break;
+        written += (size_t) w;
+    }
+    check(written == kFileBytes, "inflight cap E2E: write 1 MiB fixture");
+
+    constexpr int kRing = 16;
+    constexpr size_t kStride = 98304;   // 96 KiB per slot (covers 64 KiB oversized read + alignment)
+    void* raw_slab = basalt::platform::DirectFile::alloc_aligned((size_t) kRing * kStride);
+    check(raw_slab != nullptr, "inflight cap E2E: allocate aligned slab");
+    if (raw_slab == nullptr) { ::close(fd); return; }
+    auto* slab = static_cast<uint8_t*>(raw_slab);
+
+    PrefillDirectReader reader;
+    reader.register_buffer(slab, (size_t) kRing * kStride);
+    IoBudgetPacer pacer;
+    pacer.configure(IoBudgetConfig{});
+    PrefillDirectReader::CoalescePolicy pol{};
+    pol.slot_stride = kStride;
+    pol.ring_depth = kRing;
+
+    // 3a. Tight 32 KiB aggregate byte cap over 12 x 16 KiB contiguous jobs (would be 192 KiB uncapped).
+    {
+        std::vector<TestJob> jobs;
+        for (int i = 0; i < 12; ++i) jobs.push_back({fd, (uint64_t) i * 16384u, 16384u, nullptr});
+        PrefillInflightBudget shared;
+        std::atomic<bool> ab{false};
+        std::vector<std::vector<uint8_t>> got(jobs.size());
+        const auto st = reader.run_coalesced(
+            jobs.data(), (int) jobs.size(), /*max_inflight=*/8, pacer, ab,
+            [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
+            [&](int j, const uint8_t* data) { got[(size_t) j].assign(data, data + jobs[(size_t) j].bytes); },
+            [&](int j, uint8_t* dst) -> const uint8_t* {
+                const ssize_t r = ::pread(fd, dst, jobs[(size_t) j].bytes, (off_t) jobs[(size_t) j].off);
+                return r == (ssize_t) jobs[(size_t) j].bytes ? dst : nullptr;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
+        bool ok = (st.direct_reads == jobs.size() && st.peak_inflight_bytes <= 32768u &&
+                   shared.peak() <= 32768u && shared.used() == 0);
+        for (size_t j = 0; j < jobs.size() && ok; ++j)
+            ok = (got[j].size() == jobs[j].bytes &&
+                  std::memcmp(got[j].data(), pattern.data() + jobs[j].off, jobs[j].bytes) == 0);
+        check(ok, "inflight cap E2E: 32 KiB aggregate ceiling bounds peak_inflight_bytes <= 32 KiB bit-exact with 0 leak");
+    }
+
+    // 3b. Oversized single-request progress: 64 KiB jobs under 32 KiB cap must complete bit-exact without coalescing past cap.
+    {
+        std::vector<TestJob> big_jobs = {
+            {fd, 0, 65536u, nullptr},
+            {fd, 65536u, 65536u, nullptr},
+            {fd, 131072u, 65536u, nullptr},
+        };
+        PrefillInflightBudget shared;
+        std::atomic<bool> ab{false};
+        std::vector<std::vector<uint8_t>> got(big_jobs.size());
+        const auto st = reader.run_coalesced(
+            big_jobs.data(), (int) big_jobs.size(), /*max_inflight=*/4, pacer, ab,
+            [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
+            [&](int j, const uint8_t* data) { got[(size_t) j].assign(data, data + big_jobs[(size_t) j].bytes); },
+            [&](int j, uint8_t* dst) -> const uint8_t* {
+                const ssize_t r = ::pread(fd, dst, big_jobs[(size_t) j].bytes, (off_t) big_jobs[(size_t) j].off);
+                return r == (ssize_t) big_jobs[(size_t) j].bytes ? dst : nullptr;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
+        bool ok = (st.direct_reads == 3 && st.coalesced_runs == 0 && st.peak_inflight == 1 &&
+                   st.peak_inflight_bytes == 65536u && shared.used() == 0);
+        for (size_t j = 0; j < big_jobs.size() && ok; ++j)
+            ok = (got[j].size() == big_jobs[j].bytes &&
+                  std::memcmp(got[j].data(), pattern.data() + big_jobs[j].off, big_jobs[j].bytes) == 0);
+        check(ok, "inflight cap E2E: oversized 64 KiB jobs progress 1-at-a-time under 32 KiB cap bit-exact with 0 leak");
+    }
+
+    // 3c. Concurrent two-lane shared budget (main + ahead_stager): combined peak never exceeds 48 KiB and drains to 0.
+    {
+        void* raw_slab2 = basalt::platform::DirectFile::alloc_aligned((size_t) kRing * kStride);
+        check(raw_slab2 != nullptr, "inflight cap E2E: allocate second lane slab");
+        if (raw_slab2 != nullptr) {
+            auto* slab2 = static_cast<uint8_t*>(raw_slab2);
+            PrefillDirectReader reader2;
+            reader2.register_buffer(slab2, (size_t) kRing * kStride);
+            std::vector<TestJob> j1, j2;
+            for (int i = 0; i < 16; ++i) {
+                j1.push_back({fd, (uint64_t) i * 16384u, 16384u, nullptr});
+                j2.push_back({fd, 262144u + (uint64_t) i * 16384u, 16384u, nullptr});
+            }
+            PrefillInflightBudget shared;
+            std::atomic<bool> ab{false};
+            std::vector<std::vector<uint8_t>> g1(j1.size()), g2(j2.size());
+            auto run_lane = [&](PrefillDirectReader& rdr, uint8_t* sl, const std::vector<TestJob>& js,
+                                std::vector<std::vector<uint8_t>>& out) {
+                (void) rdr.run_coalesced(
+                    js.data(), (int) js.size(), 8, pacer, ab,
+                    [&](int j, bool) -> uint8_t* { return sl + (size_t) (j % kRing) * kStride; },
+                    [&](int j, const uint8_t* data) { out[(size_t) j].assign(data, data + js[(size_t) j].bytes); },
+                    [&](int j, uint8_t* dst) -> const uint8_t* {
+                        const ssize_t r = ::pread(fd, dst, js[(size_t) j].bytes, (off_t) js[(size_t) j].off);
+                        return r == (ssize_t) js[(size_t) j].bytes ? dst : nullptr;
+                    },
+                    SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/49152u, &shared);
+            };
+            std::thread t1([&] { run_lane(reader, slab, j1, g1); });
+            std::thread t2([&] { run_lane(reader2, slab2, j2, g2); });
+            t1.join();
+            t2.join();
+            bool ok = (shared.peak() <= 49152u && shared.used() == 0);
+            for (size_t i = 0; i < j1.size() && ok; ++i)
+                ok = (g1[i].size() == j1[i].bytes && std::memcmp(g1[i].data(), pattern.data() + j1[i].off, j1[i].bytes) == 0 &&
+                      g2[i].size() == j2[i].bytes && std::memcmp(g2[i].data(), pattern.data() + j2[i].off, j2[i].bytes) == 0);
+            check(ok, "inflight cap E2E: two concurrent prefill lanes sharing 48 KiB budget stay <= 48 KiB bit-exact");
+            reader2.clear();
+            basalt::platform::DirectFile::free_aligned(raw_slab2);
+        }
+    }
+
+    reader.clear();
+    basalt::platform::DirectFile::free_aligned(raw_slab);
+    ::close(fd);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +682,7 @@ int main() {
     test_partial_vram_reclaim();
     test_suffix_drafter_and_compact_contract();
     test_doorbell_fire_layer_invariant();
+    test_aggregate_inflight_byte_cap();
     std::printf(g_fail ? "%d FAILED\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -82,6 +82,8 @@ struct Stager {
     int pre_direct_inflight_ = 8;
     size_t direct_burst_bytes_ = SIZE_MAX;
     size_t pre_direct_burst_bytes_ = SIZE_MAX;
+    size_t direct_inflight_bytes_ = PrefillDirectReader::kDefaultMaxInflightBytes;
+    size_t pre_direct_inflight_bytes_ = PrefillDirectReader::kDefaultMaxInflightBytes;
     bool main_use_direct_ = false;
     bool pre_use_direct_ = false;
     // gen << 32 | n << 16 | next index: a claim is a CAS on the generation it woke for (a thread late from the

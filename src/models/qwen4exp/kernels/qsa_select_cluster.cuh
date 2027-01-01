@@ -98,9 +98,9 @@ __device__ __forceinline__ void mbar_init(uint32_t a, int count) {
 __device__ __forceinline__ void mbar_expect(uint32_t a, uint32_t bytes) {
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(a), "r"(bytes) : "memory");
 }
-__device__ __forceinline__ void mbar_wait(uint32_t a) {   // phase 0 of a barrier used once
+__device__ __forceinline__ void mbar_wait(uint32_t a) {   // phase 0 of a barrier used once; cluster scope pairs with peer st.async.shared::cluster
     asm volatile(
-        "{\n .reg .pred P1;\n LAB_WAIT:\n mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], 0;\n @P1 bra DONE;\n bra LAB_WAIT;\n DONE:\n}\n" ::"r"(a)
+        "{\n .reg .pred P1;\n LAB_WAIT:\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 P1, [%0], 0;\n @P1 bra DONE;\n bra LAB_WAIT;\n DONE:\n}\n" ::"r"(a)
         : "memory");
 }
 __device__ __forceinline__ uint32_t cl_map32(uint32_t a, unsigned rank) {   // a in CTA `rank`'s shared memory

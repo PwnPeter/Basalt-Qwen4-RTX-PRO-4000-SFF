@@ -7,7 +7,9 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/log_text.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -101,6 +104,8 @@ struct Model {
 
 }  // namespace
 #include "expert_tier_spill.hpp"
+#include "expert_tier_test_take_back_log.inc"
+
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -991,6 +996,7 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    if (core::vmm::supported() && !check_take_back_log(path, fd, data, blob)) ++g_fail;
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

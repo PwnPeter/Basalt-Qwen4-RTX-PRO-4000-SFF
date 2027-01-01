@@ -55,13 +55,9 @@ __device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase
     basalt::kernels::ptx::mbarrier_wait(b, phase);
 }
 // thread 0: `bytes` from `src` into `dst`, completing on `bar`
-__device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src,
-                                          unsigned bytes, bool single_use) {
+__device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
     basalt::kernels::ptx::mbarrier_arrive_expect_tx(bar, bytes);
-    if (single_use)
-        basalt::kernels::ptx::bulk_g2s_hint(dst, src, bytes, bar, basalt::kernels::ptx::evict_first_policy());
-    else
-        basalt::kernels::ptx::bulk_g2s(dst, src, bytes, bar);
+    basalt::kernels::ptx::bulk_g2s(dst, src, bytes, bar);
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
@@ -91,7 +87,7 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
 #pragma unroll
         for (int j = 0; j < kNvSteps<K>; ++j) {
             const int kk = wp + 8 * j, yb = kk >> 1, a_off = 1 + 4 * ((kk & 3) & 1) + t;
-            x.b[ct][j] = xg ? xg[9 * yb + a_off] : 0u;
+            x.b[ct][j] = xg ? __ldg(xg + 9 * yb + a_off) : 0u;
             x.d0[ct][j] = x0 ? __low2float(*reinterpret_cast<const half2*>(x0 + 9 * yb)) : 0.0f;
             x.d1[ct][j] = x1 ? __low2float(*reinterpret_cast<const half2*>(x1 + 9 * yb)) : 0.0f;
         }
@@ -159,9 +155,9 @@ __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1*
             if constexpr (TY == 40) {   // bytes 2 t, 2 t + 8, 16 + 2 t, 24 + 2 t and the ones after them
                 const int w = 1 + (t >> 1), sh = 16 * (t & 1);
 #pragma unroll
-                for (int m = 0; m < 4; ++m) x.b[ct][j][m] = s8x2_half2(xg && in ? xg[9 * u + w + 2 * m] >> sh : 0u);
+                for (int m = 0; m < 4; ++m) x.b[ct][j][m] = s8x2_half2(xg && in ? __ldg(xg + 9 * u + w + 2 * m) >> sh : 0u);
             } else {
-                const uint32_t q0 = xg && in ? xg[9 * u + 1 + t] : 0u, q1 = xg && in ? xg[9 * u + 5 + t] : 0u;
+                const uint32_t q0 = xg && in ? __ldg(xg + 9 * u + 1 + t) : 0u, q1 = xg && in ? __ldg(xg + 9 * u + 5 + t) : 0u;
                 x.b[ct][j][0] = s8x2_half2(q0);
                 x.b[ct][j][1] = s8x2_half2(q0 >> 16);
                 x.b[ct][j][2] = s8x2_half2(q1);
@@ -322,10 +318,7 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     const auto request = [&](int i, int slot) {   // thread 0: item i's tile into `slot`, the one after it into L2
         int e_a, r_a;
         locate(i, ahead_g, e_a, r_a);
-        static_assert(TB % 16 == 0);
-        // A single chunk reads each weight tile just once. More chunks reuse it.
-        const bool single_use = s_pre[ahead_g + 1] - s_pre[ahead_g] == nx;
-        tile_load(smem + slot * TB, &bar[slot], src(ahead_g, r_a), (unsigned) TB, single_use);
+        tile_load(smem + slot * TB, &bar[slot], src(ahead_g, r_a), (unsigned) TB);
         if (i + 1 < i1) {
             int gj = ahead_g;
             locate(i + 1, gj, e_a, r_a);

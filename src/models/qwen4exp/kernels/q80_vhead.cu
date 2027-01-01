@@ -266,9 +266,9 @@ __global__ void __launch_bounds__(kWideWarps * WARP, 2 / MT) q80p_wide_kernel(co
         for (int it = tid; it < ROWS * NB; it += NT) {
             const int r = it / NB, b = it % NB;
             const uint8_t* rp = w + (size_t) min(rb + r, n_out - 1) * RB;
-            const uint4 nib = __ldcs(reinterpret_cast<const uint4*>(rp + q80p::nib_at(NB)) + b);
-            const uint2 tp = __ldcs(reinterpret_cast<const uint2*>(rp + q80p::top_at(NB)) + b);
-            const uint2 lw = __ldcs(reinterpret_cast<const uint2*>(rp + q80p::low_at(NB)) + b);
+            const uint4 nib = __ldg(reinterpret_cast<const uint4*>(rp + q80p::nib_at(NB)) + b);
+            const uint2 tp = __ldg(reinterpret_cast<const uint2*>(rp + q80p::top_at(NB)) + b);
+            const uint2 lw = __ldg(reinterpret_cast<const uint2*>(rp + q80p::low_at(NB)) + b);
             const uint32_t n4[4] = {nib.x, nib.y, nib.z, nib.w}, t2[2] = {tp.x, tp.y}, l2[2] = {lw.x, lw.y};
             int v[8];
 #pragma unroll
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP, 2 / MT) q80p_wide_kernel(co
             uint4* dst = reinterpret_cast<uint4*>(sm + (size_t) r * kTileStride<NB> + 32 * b);
             dst[0] = make_uint4((uint32_t) v[0], (uint32_t) v[1], (uint32_t) v[2], (uint32_t) v[3]);
             dst[1] = make_uint4((uint32_t) v[4], (uint32_t) v[5], (uint32_t) v[6], (uint32_t) v[7]);
-            dw[r * NB + b] = __half2float(__ldcs(reinterpret_cast<const half*>(rp + q80p::kScales) + b));
+            dw[r * NB + b] = __half2float(__ldg(reinterpret_cast<const half*>(rp + q80p::kScales) + b));
         }
         if (!waited) {   // the weights are constant: decoded before the wait
             pdl_wait();

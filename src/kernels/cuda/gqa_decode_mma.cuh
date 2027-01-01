@@ -71,7 +71,8 @@ template <int HD, bool I8, bool F4, int NTL, class SegView = DecSegs>
 // three blocks an SM at head width 128, two blocks an SM at head width 256 with NTL=2 swizzled dynamic shared memory)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
 __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
-    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const SegView segs, int n_chunks, float scale, float* part_all) {
+    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const __grid_constant__ SegView segs, int n_chunks,
+                      float scale, float* part_all) {
     constexpr bool kDyn = (HD == 256 && NTL == 2);
     constexpr int LD = kDyn ? HD : (HD + 8);   // kDyn uses XOR bank-swizzle so two blocks fit in 100 KiB shared memory
     constexpr int NT = HD / 32;                // P V: a warp's 8-dim tiles

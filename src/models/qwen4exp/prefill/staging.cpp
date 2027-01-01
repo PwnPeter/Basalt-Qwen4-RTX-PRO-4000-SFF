@@ -12,16 +12,57 @@ bool Stager::init(size_t blob_bytes, int nthreads) {
     dma_done.assign((size_t) kBufMax, nullptr);
     pageable.resize((size_t) kBufMax);
     for (int i = 0; i < kPrefetchSlots; ++i) pre_ready[i].store(0, std::memory_order_relaxed);
+    for (int i = 0; i < kRing; ++i) { span_start_[i] = -1; span_end_[i] = -1; span_done_[i] = 0; }
     buffer_bytes = blob_bytes + 3 * core::kStageAlign;   // align the pointer, then round both file edges
+    slot_stride_ = core::round_up_align(buffer_bytes);
     init_threads_ = std::max(1, nthreads);
     return true;
 }
 
-// Fully resident and already pinned tiers never need a second host copy. Grow lazily per used slot range.
+// Fully resident and already pinned tiers never need a second host copy. Grow lazily per used slot range, preferring
+// one contiguous 4 KiB-aligned pinned slab per lane so io_uring fixed buffers and contiguous-LBA coalescing run with
+// zero extra host RAM.
 void Stager::ensure_range(size_t first, size_t end) {
     std::lock_guard<std::mutex> alk(alloc_mu_);
     const core::OnDevice od(device);
     const size_t hi = std::min(end, (size_t) kBufMax);
+    if (first == 0 && hi <= (size_t) kRing && main_slab_ == nullptr && slot_stride_ > 0) {
+        const size_t slab_slots = std::min((size_t) kRing, std::max(hi, (size_t) active_ring));
+        bool any_allocated = false;
+        for (size_t i = 0; i < slab_slots; ++i)
+            if (buf[i] != nullptr) { any_allocated = true; break; }
+        if (!any_allocated && slab_slots > 0) {
+            const size_t bytes = slab_slots * slot_stride_;
+            if (cudaHostAlloc((void**) &main_slab_, bytes, cudaHostAllocDefault) == cudaSuccess) {
+                main_slab_bytes_ = bytes;
+                main_slab_slots_ = (int) slab_slots;
+                for (size_t i = 0; i < slab_slots; ++i) {
+                    buf[i] = main_slab_ + i * slot_stride_;
+                    pinned[i] = 0;   // owned by main_slab_, freed once in ~Stager()
+                }
+            } else {
+                cudaGetLastError();
+                main_slab_ = nullptr;
+            }
+        }
+    } else if (first == (size_t) kRing && hi <= (size_t) kBufMax && pre_slab_ == nullptr && slot_stride_ > 0) {
+        bool any_allocated = false;
+        for (size_t i = (size_t) kRing; i < (size_t) kBufMax; ++i)
+            if (buf[i] != nullptr) { any_allocated = true; break; }
+        if (!any_allocated) {
+            const size_t bytes = (size_t) kPrefetchSlots * slot_stride_;
+            if (cudaHostAlloc((void**) &pre_slab_, bytes, cudaHostAllocDefault) == cudaSuccess) {
+                pre_slab_bytes_ = bytes;
+                for (size_t i = 0; i < (size_t) kPrefetchSlots; ++i) {
+                    buf[(size_t) kRing + i] = pre_slab_ + i * slot_stride_;
+                    pinned[(size_t) kRing + i] = 0;   // owned by pre_slab_, freed once in ~Stager()
+                }
+            } else {
+                cudaGetLastError();
+                pre_slab_ = nullptr;
+            }
+        }
+    }
     for (size_t i = first; i < hi; ++i) {
         if (!buf[i]) {
             pinned[i] = cudaHostAlloc((void**) &buf[i], buffer_bytes, cudaHostAllocDefault) == cudaSuccess;
@@ -66,6 +107,8 @@ Stager::~Stager() {
     const core::OnDevice od(device);
     for (size_t i = 0; i < dma_done.size(); ++i)
         if (dma_done[i]) cudaEventDestroy(dma_done[i]);
+    if (main_slab_) cudaFreeHost(main_slab_);
+    if (pre_slab_) cudaFreeHost(pre_slab_);
     for (size_t i = 0; i < buf.size(); ++i)
         if (buf[i] && i < pinned.size() && pinned[i]) cudaFreeHost(buf[i]);
 }
@@ -117,7 +160,12 @@ void Stager::work(int tid) {
             if (tid != 0) continue;
             if (!main_abort.load(std::memory_order_acquire)) {
                 const int n_jobs = (int) jobs.size();
-                (void) direct_reader_.run(
+                PrefillDirectReader::CoalescePolicy coalesce{};
+                if (main_slab_ != nullptr && main_slab_slots_ >= ring_depth && slot_stride_ > 0) {
+                    coalesce.slot_stride = slot_stride_;
+                    coalesce.ring_depth = ring_depth;
+                }
+                (void) direct_reader_.run_coalesced(
                     jobs.data(), n_jobs, inflight, pacer_, main_abort,
                     [&](int j, bool block) -> uint8_t* {
                         const int b = j % ring_depth;
@@ -140,7 +188,16 @@ void Stager::work(int tid) {
                     [&](int j, uint8_t* dst) -> const uint8_t* {
                         return read_job(jobs[(size_t) j], dst, j, /*allow_ahead=*/true);
                     },
-                    burst_cap);
+                    burst_cap, coalesce,
+                    [&](int job0, int count) {
+                        const int end_j = job0 + count - 1;
+                        for (int m = 0; m < count; ++m) {
+                            const int b = (job0 + m) % ring_depth;
+                            span_start_[(size_t) b] = job0;
+                            span_end_[(size_t) b] = end_j;
+                            span_done_[(size_t) b] = 0;
+                        }
+                    });
             }
             if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) active.notify_all();
             continue;
@@ -268,6 +325,8 @@ void Stager::start(std::vector<Job>&& js) {
     }
     active_ring = stager_ring_depth(any_file, kFileRing, kMemRing);
     ensure_range(0, StageRing::buffers(jobs.size(), active_ring));
+    for (int i = 0; i < kRing; ++i) { span_start_[i] = -1; span_end_[i] = -1; span_done_[i] = 0; }
+    if (any_file && main_slab_ != nullptr) direct_reader_.register_buffer(main_slab_, main_slab_bytes_);
     ring.reset(active_ring);
     if (any_file) open_directs(jobs);
     const IoBudgetConfig io_cfg = resolve_io_budget(
@@ -297,9 +356,30 @@ const uint8_t* Stager::wait(int j) {
 
 cudaError_t Stager::issued_one(int j, cudaStream_t copy) {
     const size_t b = (size_t) (j % active_ring);
-    const cudaError_t e = dma_done[b] != nullptr ? cudaEventRecord(dma_done[b], copy) : cudaStreamSynchronize(copy);
-    if (e == cudaSuccess) ring.issued(j);
-    return e;
+    const cudaError_t self_err =
+        dma_done[b] != nullptr ? cudaEventRecord(dma_done[b], copy) : cudaStreamSynchronize(copy);
+    if (self_err != cudaSuccess) return self_err;
+    const int s0 = span_start_[b] >= 0 ? span_start_[b] : j;
+    const int se = span_end_[b] >= 0 ? span_end_[b] : j;
+    if (s0 == j && se == j) {
+        span_start_[b] = -1;
+        span_end_[b] = -1;
+        span_done_[b] = 0;
+        ring.issued(j);
+        return cudaSuccess;
+    }
+    span_done_[b] = 1;
+    for (int s = s0; s <= se; ++s) {
+        if (span_done_[(size_t) (s % active_ring)] == 0) return cudaSuccess;
+    }
+    for (int s = s0; s <= se; ++s) {
+        const size_t sb = (size_t) (s % active_ring);
+        span_start_[sb] = -1;
+        span_end_[sb] = -1;
+        span_done_[sb] = 0;
+        ring.issued(s);
+    }
+    return cudaSuccess;
 }
 
 void Stager::finish() {
@@ -325,6 +405,7 @@ void Stager::start_prefetch(std::vector<Job>&& js) {
         if (pre_jobs[i].fd >= 0) any_file = true;
     }
     ensure_range((size_t) kRing, (size_t) kRing + pre_jobs.size());
+    if (any_file && pre_slab_ != nullptr) pre_direct_reader_.register_buffer(pre_slab_, pre_slab_bytes_);
     if (any_file) open_directs(pre_jobs);
     const IoBudgetConfig io_cfg = resolve_io_budget(
         basalt::platform::ram_reserve(), any_file,

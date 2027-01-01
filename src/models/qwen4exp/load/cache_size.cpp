@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
+#include "partial_vram_reclaim.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
@@ -436,6 +437,42 @@ int cache_size(Context& context) {
                             break;
                         }
                     }
+                }
+            }
+            // On a single-GPU partial-resident elastic-KV card (e.g. MXFP8 SSD on 24 GiB VRAM), reclaim `lb.first`
+            // (already yielded on demand by the elastic tail like `batch_first_bytes`) and auto-reserve slack down to
+            // `kPartialElasticReserveMib` (352 MiB) to keep ~80 additional experts permanently resident in GDDR7.
+            if (slots < (int64_t) profile.size()) {
+                const PartialVramReclaim pr = compute_partial_vram_reclaim(PartialVramReclaimInput{
+                    /*single_gpu=*/!multi_gpu && !tp_on && o.peer_device < 1,
+                    /*serve=*/o.serve,
+                    /*auto_cache=*/auto_cache,
+                    /*elastic_kv=*/kv_floor > 0,
+                    /*partial_resident=*/true,
+                    /*vram_reserve_given=*/o.vram_reserve_given,
+                    /*current_reserve_mib=*/o.vram_reserve_mib,
+                    /*lb_first_bytes=*/first_b,
+                });
+                if (pr.total_reclaimed_bytes() > 0) {
+                    if (pr.reclaimed_first_bytes > 0) {
+                        first_b -= pr.reclaimed_first_bytes;
+                        late_b -= pr.reclaimed_first_bytes;
+                        reserve -= pr.reclaimed_first_bytes;
+                        o.first_request_bytes = first_b;
+                    }
+                    if (pr.reclaimed_reserve_bytes > 0) {
+                        o.vram_reserve_mib = pr.new_reserve_mib;
+                        reserve -= pr.reclaimed_reserve_bytes;
+                        const size_t reduced = (size_t) o.vram_reserve_mib << 20;
+                        if (basalt::core::gpu_mem_info_after_reserve(reduced, &avail_b, &total_b) == cudaSuccess)
+                            free_b = avail_b + reduced;
+                    }
+                    slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
+                    auto_cache_budget_bytes = std::max<int64_t>((int64_t) free_b - reserve, 0);
+                    basalt::log::info("basalt generate",
+                                      "partial-resident elastic-KV VRAM reclaim: +%lld MiB (reserve %d MiB, first-req +%lld MiB) -> %lld slots",
+                                      (long long) (pr.total_reclaimed_bytes() >> 20), o.vram_reserve_mib,
+                                      (long long) (pr.reclaimed_first_bytes >> 20), (long long) slots);
                 }
             }
         }

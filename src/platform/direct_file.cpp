@@ -444,6 +444,10 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     return accepted;
 }
 
+bool DirectFile::register_buffers(const FixedBuffer*, size_t) { return false; }
+void DirectFile::unregister_buffers() {}
+bool DirectFile::has_registered_buffers() const { return false; }
+
 bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (!impl_->writable) { err = "DirectFile: not writable"; return false; }

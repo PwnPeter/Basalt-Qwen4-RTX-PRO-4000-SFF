@@ -893,6 +893,8 @@ private:
     int slots_running_ = 1;            ///< the slots of the last round
     std::vector<uint8_t> file_tier_flags_{};   ///< per-expert flag: 1 when currently served from SSD/file tier
     HotExpertStickiness sticky_experts_{};     ///< cross-request hot-expert pinning for SSD-backed tiers
+    int64_t xq_hits_last_{};
+    int64_t xq_misses_last_{};
 
     int init_prompt();
     int init_verify();

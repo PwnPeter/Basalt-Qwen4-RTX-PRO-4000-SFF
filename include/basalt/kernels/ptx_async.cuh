@@ -75,22 +75,6 @@ __device__ __forceinline__ void cp_async_cg_16_l2_128(void* dst, const void* src
 #endif
 }
 
-// 16-byte global->shared async copy bypassing L1 with an L2 cache-eviction policy (sm_90+, e.g. evict_first for cold
-// read-only streaming weights so they do not evict hot KV cache / activations from L2). Strictly 16 bytes.
-__device__ __forceinline__ void cp_async_cg_16_hint(void* dst, const void* src, uint64_t policy) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 ::"r"(smem_u32(dst)), "l"(src), "l"(policy) : "memory");
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    (void) policy;
-    cp_async_cg_16(dst, src);
-#else
-    (void) dst;
-    (void) src;
-    (void) policy;
-#endif
-}
-
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");

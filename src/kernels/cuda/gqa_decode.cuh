@@ -109,7 +109,7 @@ __device__ __forceinline__ int64_t row_base_from(const Range& r, int64_t p0) {
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD, class SegView = DecSegs>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const SegView segs) {
+                                                          uint16_t* gated16, const __grid_constant__ SegView segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment

@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
 #pragma unroll
     for (int j = 0; j < PITEMS; ++j) {
         const int i = j * PT + tid;
-        keys[j] = i < count ? block_key(sc[i], first + i) : 0ull;
+        keys[j] = i < count ? block_key(__ldg(sc + i), first + i) : 0ull;
     }
     if (q.n_bid <= PART) {
         select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });

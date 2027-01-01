@@ -37,11 +37,12 @@ template <int HDW, class In = float, class QO = float, class Segs = NoPrepSegs>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
 __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
                                                             const float* __restrict__ q_norm,
-                                                            const float* __restrict__ k_norm, float eps, RopeSpec rope,
+                                                            const float* __restrict__ k_norm, float eps,
+                                                            const __grid_constant__ RopeSpec rope,
                                                             const int32_t* pos, int n_head, int n_kv, QO* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
                                                             int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
-                                                            Segs segs) {
+                                                            const __grid_constant__ Segs segs) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
@@ -196,7 +197,8 @@ __device__ __forceinline__ void dyn_conv2_stage(const float* x, const float* dyn
 
 template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 uint16_t* out16, int64_t T, int64_t H, int group, int64_t groups, WindowSegs segs) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, int64_t groups,
+                                 const __grid_constant__ WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     dyn_conv2_stage<Mode>(x, dyn, ld_dyn, base, out, out16, T, H, group, groups, segs,
@@ -210,7 +212,7 @@ constexpr int kConvNormHeld = 16;
 __global__ void __launch_bounds__(kConvNormThreads) dyn_conv2_add_norm_pack_kernel(
     const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* res,
     const float* __restrict__ norm_w, float eps, uint16_t* out16, float* xn, int64_t H, int group, int norm_row0,
-    WindowSegs segs) {
+    const __grid_constant__ WindowSegs segs) {
     __shared__ float red[32];
     pdl_launch_dependents();
     const int tid = threadIdx.x;

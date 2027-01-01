@@ -69,8 +69,8 @@ __device__ __forceinline__ float wide_value(unsigned key) {
 /// bias as the split kernels apply them.  Block 0 of a row also clears its scan state.
 __global__ void __launch_bounds__(kWideKeyThreads)
 sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
-                         const SamplerParams p, int k, unsigned* __restrict__ keys, int* __restrict__ ids,
-                         WideRow* __restrict__ st) {
+                         const __grid_constant__ SamplerParams p, int k, unsigned* __restrict__ keys,
+                         int* __restrict__ ids, WideRow* __restrict__ st) {
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int blo = (int) blockIdx.x * kWideBlockSpan;
@@ -126,8 +126,9 @@ __device__ __forceinline__ int wide_kept(const WideRow& r, int k, int min_keep) 
 /// the terms of those chunks' entries together; then one thread per chunk sums its terms in order.  Pass 1 holds
 /// exp(x - x0), pass 2 exp(x / T - x0 / T); pass 2's block 0 records the kept prefix.
 __global__ void __launch_bounds__(kWideTermThreads)
-sampler_wide_terms_kernel(const unsigned* __restrict__ keys, int n_vocab, int k, const SamplerParams p, int pass,
-                          double* __restrict__ e, double* __restrict__ part, WideRow* __restrict__ st) {
+sampler_wide_terms_kernel(const unsigned* __restrict__ keys, int n_vocab, int k,
+                          const __grid_constant__ SamplerParams p, int pass, double* __restrict__ e,
+                          double* __restrict__ part, WideRow* __restrict__ st) {
     const int t = blockIdx.y, c0 = (int) blockIdx.x * kWideTermChunks;
     const unsigned* kr = keys + (size_t) t * n_vocab;
     double* er = e + (size_t) t * n_vocab;
@@ -190,8 +191,9 @@ sampler_wide_scan_kernel(const double* __restrict__ part, double* __restrict__ p
 /// cumulative value exceeds u S, and the query's place in the kept prefix.
 __global__ void __launch_bounds__(32)
 sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab, int k,
-                           const SamplerParams p, int pass, const double* __restrict__ e, const double* __restrict__ pre,
-                           const int* __restrict__ query, int nq, WideRow* __restrict__ st) {
+                           const __grid_constant__ SamplerParams p, int pass, const double* __restrict__ e,
+                           const double* __restrict__ pre, const int* __restrict__ query, int nq,
+                           WideRow* __restrict__ st) {
     const int t = blockIdx.y, c = (int) (blockIdx.x * 32 + threadIdx.x);
     const unsigned* kr = keys + (size_t) t * n_vocab;
     const double* er = e + (size_t) t * n_vocab;
@@ -244,7 +246,7 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
 /// The picks and the query probabilities: one thread per row.
 __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
                                         int n_rows, const double* __restrict__ e, const double* __restrict__ pre,
-                                        const WideRow* __restrict__ st, const SamplerParams p,
+                                        const WideRow* __restrict__ st, const __grid_constant__ SamplerParams p,
                                         int t0, int* __restrict__ out, int nq, float* __restrict__ qprob) {
     const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (t >= n_rows) return;

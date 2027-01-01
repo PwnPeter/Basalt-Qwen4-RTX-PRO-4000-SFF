@@ -232,7 +232,8 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
                                                         const int32_t* __restrict__ grp_start,
                                                         const int32_t* __restrict__ n_groups,
                                                         const int32_t* __restrict__ ent_tok,
-                                                        const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                        const block_q8_1* __restrict__ xq,
+                                                        const __grid_constant__ NativeExpertLayout L,
                                                         float* __restrict__ gate, float* __restrict__ up) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * GU_ROWS + warp;             // 0 .. 2*n_ff

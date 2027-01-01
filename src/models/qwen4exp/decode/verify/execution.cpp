@@ -17,6 +17,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/sampler_compact.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -423,6 +424,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.biased = biased;
     fl_.early_sample = early_sample;
     fl_.probe = probe;
+    fl_.compact_used = false;
     fl_.taps_hook = nullptr;
     fl_.tap_fire_k = -1;
     if (ar_on()) {
@@ -627,6 +629,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int T = fl_.T;
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
+    fl_.compact_used = false;
     std::string head_err;   // a failed head pass still waits for the window below, as every other failure does
     if (early_sample) {   // every ring is served: the picks' launches queue behind the window's tail, before the wait
         progress_at("verify window: queueing the head's sampling", (int64_t) T);
@@ -635,9 +638,33 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         sp.counter = (uint64_t) pos0;
         if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
-        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
-            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
-                                probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err)) {
+            bool used_compact = false;
+            if (!probe && hist_d_ == nullptr && !top_valid_ &&
+                sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax) {
+                const size_t need = sample_compact_scratch_bytes(T);
+                if (compact_bytes_ < need) {
+                    if (compact_scratch_ != nullptr) {
+                        cudaFree(compact_scratch_);
+                        compact_scratch_ = nullptr;
+                        compact_bytes_ = 0;
+                    }
+                    if (cudaMalloc(&compact_scratch_, need) == cudaSuccess) compact_bytes_ = need;
+                    else (void) cudaGetLastError();
+                }
+                if (compact_bytes_ >= need) {
+                    SamplerParams sp_c = sp;
+                    sp_c.top_ids = nullptr;
+                    sp_c.n_top = 0;
+                    used_compact = try_sample_compact(head_logits_, T, (int) n_vocab_, sp_c, m_out_,
+                                                      compact_scratch_, compact_bytes_, cs_);
+                }
+            }
+            fl_.compact_used = used_compact;
+            if (!used_compact)
+                sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
+                                    probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
@@ -715,6 +742,27 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
+        }
+    }
+    if (fl_.compact_used) {
+        bool need_wide_fallback = false;
+        for (int t = 0; t < T; ++t) {
+            if (((volatile int32_t*) h_out_)[t] < 0) {
+                need_wide_fallback = true;
+                break;
+            }
+        }
+        if (need_wide_fallback) {
+            SamplerParams sp = sampling_;
+            if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
+            sp.counter = (uint64_t) pos0;
+            if (fork_row_) sp.row_offsets = fork_offsets(T);
+            sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
+                                nullptr, 0, nullptr, cs_);
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                err = "verify: the wide fallback sampling failed";
+                return false;
+            }
         }
     }
     gm.mark(2);

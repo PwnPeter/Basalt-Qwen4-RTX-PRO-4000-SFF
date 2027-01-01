@@ -483,7 +483,8 @@ private:
     struct WindowFlight {
         int T = 0;
         int64_t pos0 = 0;
-        bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
+        bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false,
+             compact_used = false;
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
@@ -615,6 +616,8 @@ private:
     uint32_t* row_mask_device_ = nullptr;   ///< resample_row's packed allow bitmask
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows
+    void* compact_scratch_ = nullptr;    ///< try_sample_compact short-list pre-filter scratch (allocated lazily)
+    size_t compact_bytes_ = 0;
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     std::atomic<bool> released_{false};   // release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph

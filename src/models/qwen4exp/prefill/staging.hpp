@@ -62,6 +62,15 @@ struct Stager {
     std::vector<Job> jobs;
     StageRing ring;
     size_t buffer_bytes = 0;
+    size_t slot_stride_ = 0;
+    uint8_t* main_slab_ = nullptr;                // contiguous 4 KiB-aligned pinned slab for main ring (READ_FIXED + LBA coalesce)
+    size_t main_slab_bytes_ = 0;
+    int main_slab_slots_ = 0;
+    uint8_t* pre_slab_ = nullptr;                 // contiguous 4 KiB-aligned pinned slab for prefetch lane (READ_FIXED)
+    size_t pre_slab_bytes_ = 0;
+    int span_start_[kRing]{};                     // coalesced span bounds per main ring slot (-1 when single-job)
+    int span_end_[kRing]{};
+    uint8_t span_done_[kRing]{};                  // per-slot DMA-issued flag so out-of-order consumers never drop peers
     const uint8_t* staged[kBufMax]{};   // the wanted bytes may start inside an aligned disk read
     // per-(fd, file_identity) cached unbuffered descriptors (fallback only; hot SSD path uses lock-free DirectFile)
     std::mutex direct_mu_;

@@ -26,7 +26,8 @@ namespace {
 /// /// the LOWEST index wins a tie.  Each thread keeps that rule over its own strided subset and the reduction resolves
 /// /// two candidates by taking the larger value and, on equality, the SMALLER index - the same total order.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
-                                      const int* __restrict__ history, int history_len, const SamplerParams p,
+                                      const int* __restrict__ history, int history_len,
+                                      const __grid_constant__ SamplerParams p,
                                       int pmin, int plen, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;

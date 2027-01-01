@@ -43,25 +43,119 @@ inline std::vector<size_t> order_jobs_by_lba(const JobT* jobs, size_t n) {
     return ord;
 }
 
-/// Per-(fd, file_identity) pool of async `DirectFile` handles (`io_uring` + `IOSQE_FIXED_FILE` on Linux; thread-pool
-/// `pread` on other POSIX platforms) with a lock-free sliding-window batch driver.
+/// Per-(fd, file_identity) pool of async `DirectFile` handles (`io_uring` + `IOSQE_FIXED_FILE` + optional
+/// `IORING_OP_READ_FIXED` on Linux; thread-pool `pread` on other POSIX platforms) with a lock-free sliding-window
+/// batch driver and optional contiguous-LBA multi-expert read coalescing.
 class PrefillDirectReader {
 public:
     static constexpr int kMaxInflight = 32;
+    static constexpr int kMaxCoalesceCount = 4;
+    static constexpr size_t kMaxCoalesceBytes = 16u << 20;
+    static constexpr size_t kMaxCoalesceGap = core::kStageAlign;
+
+    struct CoalescePolicy {
+        size_t slot_stride = 0;                 ///< > 0 enables coalescing over contiguous slab slots spaced by stride
+        int ring_depth = 0;                     ///< > 0 prevents coalescing across ring wrap-around (`j % ring_depth`)
+        int max_count = kMaxCoalesceCount;
+        size_t max_bytes = kMaxCoalesceBytes;
+        size_t max_gap = kMaxCoalesceGap;
+    };
+
+    struct CoalescedRun {
+        int count = 0;
+        uint64_t off_aligned = 0;
+        size_t read_len = 0;
+        size_t need_bytes = 0;
+        size_t head_offsets[kMaxCoalesceCount]{};
+    };
 
     struct Stats {
         uint64_t direct_reads = 0;
         uint64_t fallback_reads = 0;
         uint64_t batches_submitted = 0;
+        uint64_t coalesced_runs = 0;
+        uint64_t coalesced_jobs = 0;
         int peak_inflight = 0;
     };
+
+    /// Pure deterministic planner for coalescing consecutive file-backed jobs into one aligned direct read over a
+    /// contiguous slab (`dsts[m] == dsts[0] + m * slot_stride`). Returns `count == 0` if job `start_j` is invalid.
+    template <class JobT>
+    static CoalescedRun plan_coalesced_run(const JobT* jobs, int start_j, int n, int fd, uint8_t* const* dsts,
+                                           int avail_dsts, const CoalescePolicy& pol,
+                                           size_t max_bytes_cap = SIZE_MAX) {
+        CoalescedRun plan{};
+        if (jobs == nullptr || start_j < 0 || start_j >= n || fd < 0 || dsts == nullptr || avail_dsts <= 0 ||
+            dsts[0] == nullptr) {
+            return plan;
+        }
+        constexpr size_t kAlign = core::kStageAlign;
+        const auto& j0 = jobs[start_j];
+        if (j0.fd != fd || j0.bytes == 0 || j0.bytes > UINT32_MAX - 2 * kAlign ||
+            j0.off > (uint64_t) INT64_MAX - j0.bytes) {
+            return plan;
+        }
+        const uint64_t off0 = j0.off & ~(uint64_t) (kAlign - 1);
+        const size_t head0 = (size_t) (j0.off - off0);
+        const size_t need0 = head0 + j0.bytes;
+        const size_t len0 = core::round_up_align(need0);
+        const size_t pad0 = (-(uintptr_t) dsts[0]) & (kAlign - 1);
+
+        plan.count = 1;
+        plan.off_aligned = off0;
+        plan.need_bytes = need0;
+        plan.read_len = len0;
+        plan.head_offsets[0] = head0;
+        if (pol.slot_stride == 0 || pol.max_count <= 1) return plan;
+
+        const size_t run_byte_cap = std::min(pol.max_bytes, max_bytes_cap);
+        int lim = std::min({avail_dsts, pol.max_count, kMaxCoalesceCount, n - start_j});
+        if (pol.ring_depth > 0) lim = std::min(lim, pol.ring_depth - (start_j % pol.ring_depth));
+        uint64_t prev_end = j0.off + j0.bytes;
+        for (int m = 1; m < lim; ++m) {
+            if (dsts[m] != dsts[0] + (size_t) m * pol.slot_stride) break;
+            const auto& jm = jobs[start_j + m];
+            if (jm.fd != fd || jm.bytes == 0 || jm.off > (uint64_t) INT64_MAX - jm.bytes) break;
+            if (jm.off < prev_end || jm.off - prev_end > pol.max_gap) break;
+            const uint64_t cand_end = jm.off + jm.bytes;
+            if (cand_end < off0 || cand_end - off0 > (uint64_t) (UINT32_MAX - kAlign)) break;
+            const size_t cand_need = (size_t) (cand_end - off0);
+            const size_t cand_len = core::round_up_align(cand_need);
+            if (cand_len > run_byte_cap) break;
+            if (pad0 + cand_len > (size_t) (m + 1) * pol.slot_stride) break;
+            plan.head_offsets[m] = (size_t) (jm.off - off0);
+            plan.need_bytes = cand_need;
+            plan.read_len = cand_len;
+            plan.count = m + 1;
+            prev_end = cand_end;
+        }
+        return plan;
+    }
 
     PrefillDirectReader() = default;
     ~PrefillDirectReader() { clear(); }
     PrefillDirectReader(const PrefillDirectReader&) = delete;
     PrefillDirectReader& operator=(const PrefillDirectReader&) = delete;
 
+    /// Registers one page-aligned host slab for `IORING_OP_READ_FIXED` on all open and future `DirectFile` handles.
+    /// Callers must call `unregister_buffers()` or `clear()` before freeing the slab memory.
+    void register_buffer(void* base, size_t bytes) {
+        if (base == nullptr || bytes == 0) return;
+        for (const auto& b : reg_bufs_)
+            if (b.base == base && b.length == bytes) return;
+        reg_bufs_.push_back(platform::FixedBuffer{base, bytes});
+        for (auto& e : entries_)
+            if (e.file && e.file->is_open()) (void) e.file->register_buffers(reg_bufs_.data(), reg_bufs_.size());
+    }
+
+    void unregister_buffers() {
+        for (auto& e : entries_)
+            if (e.file && e.file->is_open()) e.file->unregister_buffers();
+        reg_bufs_.clear();
+    }
+
     void clear() {
+        unregister_buffers();
         entries_.clear();
     }
 
@@ -77,6 +171,20 @@ public:
     Stats run(const JobT* jobs, int n, int max_inflight, IoBudgetPacer& pacer, const std::atomic<bool>& abort_flag,
               AcquireFn acquire_slot, PublishFn publish_slot, FallbackFn fallback_read,
               size_t max_burst_bytes = SIZE_MAX) {
+        return run_coalesced(jobs, n, max_inflight, pacer, abort_flag, std::move(acquire_slot),
+                             std::move(publish_slot), std::move(fallback_read), max_burst_bytes, CoalescePolicy{},
+                             [](int, int) {});
+    }
+
+    /// Coalescing variant: merges up to `coalesce.max_count` consecutive contiguous-LBA jobs sharing `cur_fd` into a
+    /// single aligned direct read across adjacent slab slots (`dst[m] == dst[0] + m * slot_stride`). Calls
+    /// `on_span(job0, count)` strictly before publishing `job0..job0+count-1` so callers can hold all `count` ring
+    /// slots until the last job's downstream H2D DMA is queued.
+    template <class JobT, class AcquireFn, class PublishFn, class FallbackFn, class SpanFn>
+    Stats run_coalesced(const JobT* jobs, int n, int max_inflight, IoBudgetPacer& pacer,
+                        const std::atomic<bool>& abort_flag, AcquireFn acquire_slot, PublishFn publish_slot,
+                        FallbackFn fallback_read, size_t max_burst_bytes, const CoalescePolicy& coalesce,
+                        SpanFn on_span) {
         Stats st{};
         if (jobs == nullptr || n <= 0) return st;
         const int win = std::clamp(max_inflight, 1, kMaxInflight);
@@ -84,11 +192,12 @@ public:
 
         struct Slot {
             bool active = false;
-            int job = -1;
-            uint8_t* raw_dst = nullptr;
+            int job0 = -1;
+            int count = 0;
+            uint8_t* raw_dsts[kMaxCoalesceCount]{};
             uint8_t* aligned_dst = nullptr;
-            size_t head = 0;
-            size_t bytes = 0;
+            size_t head_offsets[kMaxCoalesceCount]{};
+            size_t need_bytes = 0;
             size_t read_len = 0;
             uint64_t off_aligned = 0;
         };
@@ -101,6 +210,16 @@ public:
             for (int s = 0; s < win; ++s)
                 if (!slots[s].active) return s;
             return -1;
+        };
+
+        auto fallback_slot = [&](const Slot& sl) {
+            if (abort_flag.load(std::memory_order_acquire)) return;
+            for (int m = 0; m < sl.count; ++m) {
+                const uint8_t* fb = fallback_read(sl.job0 + m, sl.raw_dsts[m]);
+                ++st.fallback_reads;
+                on_span(sl.job0 + m, 1);
+                publish_slot(sl.job0 + m, fb);
+            }
         };
 
         auto reap = [&](bool block_for_one, bool drain_all) {
@@ -119,11 +238,7 @@ public:
                         const Slot sl = slots[s];
                         slots[s].active = false;
                         --in_flight;
-                        if (!abort_flag.load(std::memory_order_acquire)) {
-                            const uint8_t* fb = fallback_read(sl.job, sl.raw_dst);
-                            ++st.fallback_reads;
-                            publish_slot(sl.job, fb);
-                        }
+                        fallback_slot(sl);
                     }
                     break;
                 }
@@ -136,13 +251,17 @@ public:
                     if (!cur_entry->direct)
                         platform::advise_dontneed(cur_fd, sl.off_aligned, sl.read_len);
                     if (abort_flag.load(std::memory_order_acquire)) continue;
-                    if (c.ok && c.bytes >= sl.head + sl.bytes) {
-                        ++st.direct_reads;
-                        publish_slot(sl.job, sl.aligned_dst + sl.head);
+                    if (c.ok && c.bytes >= sl.need_bytes) {
+                        st.direct_reads += (uint64_t) sl.count;
+                        if (sl.count > 1) {
+                            ++st.coalesced_runs;
+                            st.coalesced_jobs += (uint64_t) sl.count;
+                        }
+                        on_span(sl.job0, sl.count);
+                        for (int m = 0; m < sl.count; ++m)
+                            publish_slot(sl.job0 + m, sl.aligned_dst + sl.head_offsets[m]);
                     } else {
-                        const uint8_t* fb = fallback_read(sl.job, sl.raw_dst);
-                        ++st.fallback_reads;
-                        publish_slot(sl.job, fb);
+                        fallback_slot(sl);
                     }
                 }
                 if (!drain_all) break;
@@ -171,6 +290,7 @@ public:
                 }
                 const uint8_t* data = fallback_read(next_j, dst);
                 ++st.fallback_reads;
+                on_span(next_j, 1);
                 publish_slot(next_j, data);
                 ++next_j;
                 continue;
@@ -189,6 +309,7 @@ public:
                 if (dst == nullptr) break;
                 const uint8_t* data = fallback_read(next_j, dst);
                 ++st.fallback_reads;
+                on_span(next_j, 1);
                 publish_slot(next_j, data);
                 ++next_j;
                 continue;
@@ -221,18 +342,76 @@ public:
                 if (!valid_span) {
                     const uint8_t* data = fallback_read(next_j, dst);
                     ++st.fallback_reads;
+                    on_span(next_j, 1);
                     publish_slot(next_j, data);
                     ++next_j;
                     continue;
                 }
+
+                // Attempt to coalesce adjacent contiguous-LBA jobs onto adjacent slab slots into one SQE.
+                Slot sl{};
+                sl.active = true;
+                sl.job0 = next_j;
+                sl.count = 1;
+                sl.raw_dsts[0] = dst;
+                sl.aligned_dst = aligned_dst;
+                sl.head_offsets[0] = head;
+                sl.need_bytes = head + jb.bytes;
+                sl.read_len = read_len;
+                sl.off_aligned = off_aligned;
+
+                uint8_t* deferred_dst = nullptr;
+                int deferred_job = -1;
+                if (coalesce.slot_stride > 0 && coalesce.max_count > 1) {
+                    const size_t rem_burst =
+                        burst_cap != SIZE_MAX ? (burst_cap > batch_bytes ? burst_cap - batch_bytes : 0) : SIZE_MAX;
+                    const size_t run_cap = std::min(coalesce.max_bytes, rem_burst);
+                    int lim = std::min({coalesce.max_count, kMaxCoalesceCount, n - next_j});
+                    if (coalesce.ring_depth > 0) lim = std::min(lim, coalesce.ring_depth - (next_j % coalesce.ring_depth));
+                    uint64_t prev_end = jb.off + jb.bytes;
+                    for (int m = 1; m < lim; ++m) {
+                        if (abort_flag.load(std::memory_order_acquire)) break;
+                        const auto& jm = jobs[next_j + m];
+                        if (jm.fd != cur_fd || jm.bytes == 0 || jm.off > (uint64_t) INT64_MAX - jm.bytes) break;
+                        if (jm.off < prev_end || jm.off - prev_end > coalesce.max_gap) break;
+                        const uint64_t cand_end = jm.off + jm.bytes;
+                        if (cand_end < off_aligned || cand_end - off_aligned > (uint64_t) (UINT32_MAX - kAlign)) break;
+                        const size_t cand_need = (size_t) (cand_end - off_aligned);
+                        const size_t cand_len = core::round_up_align(cand_need);
+                        if (cand_len > run_cap) break;
+                        if (pad + cand_len > (size_t) (m + 1) * coalesce.slot_stride) break;
+                        uint8_t* dst_m = acquire_slot(next_j + m, /*block=*/false);
+                        if (dst_m == nullptr) break;
+                        if (dst_m != dst + (size_t) m * coalesce.slot_stride) {
+                            // Non-contiguous fallback slot: handle safely as a standalone fallback rather than dropping.
+                            deferred_dst = dst_m;
+                            deferred_job = next_j + m;
+                            break;
+                        }
+                        sl.raw_dsts[m] = dst_m;
+                        sl.head_offsets[m] = (size_t) (jm.off - off_aligned);
+                        sl.need_bytes = cand_need;
+                        sl.read_len = cand_len;
+                        sl.count = m + 1;
+                        prev_end = cand_end;
+                    }
+                }
+
                 const int sid = take_slot();
                 if (sid < 0) break;
-                slots[sid] = Slot{true, next_j, dst, aligned_dst, head, jb.bytes, read_len, off_aligned};
-                reqs[nb] = platform::ReadRequest{off_aligned, aligned_dst, (uint32_t) read_len, (uint64_t) sid};
+                slots[sid] = sl;
+                reqs[nb] = platform::ReadRequest{sl.off_aligned, sl.aligned_dst, (uint32_t) sl.read_len, (uint64_t) sid};
                 req_slots[nb] = sid;
-                batch_bytes += read_len;
+                batch_bytes += sl.read_len;
                 ++nb;
-                ++next_j;
+                next_j += sl.count;
+                if (deferred_dst != nullptr) {
+                    const uint8_t* fb = fallback_read(deferred_job, deferred_dst);
+                    ++st.fallback_reads;
+                    on_span(deferred_job, 1);
+                    publish_slot(deferred_job, fb);
+                    ++next_j;
+                }
             }
 
             if (nb > 0) {
@@ -248,11 +427,7 @@ public:
                     const int sid = req_slots[i];
                     const Slot sl = slots[sid];
                     slots[sid].active = false;
-                    if (!abort_flag.load(std::memory_order_acquire)) {
-                        const uint8_t* fb = fallback_read(sl.job, sl.raw_dst);
-                        ++st.fallback_reads;
-                        publish_slot(sl.job, fb);
-                    }
+                    fallback_slot(sl);
                 }
             } else if (in_flight > 0) {
                 // Window full or next destination ring slot still held by GPU DMA: wait for 1+ completions.
@@ -296,6 +471,7 @@ private:
             it->direct = false;
             return nullptr;
         }
+        if (!reg_bufs_.empty()) (void) it->file->register_buffers(reg_bufs_.data(), reg_bufs_.size());
         it->identity = has_id ? std::move(id) : std::string{};
         it->depth = depth;
         it->direct = it->file->bypasses_cache();
@@ -303,6 +479,7 @@ private:
     }
 
     std::vector<Entry> entries_;
+    std::vector<platform::FixedBuffer> reg_bufs_;
 };
 
 }  // namespace basalt::prefill::detail

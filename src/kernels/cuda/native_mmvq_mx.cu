@@ -96,8 +96,8 @@ __device__ __forceinline__ void mx_pk_loop(const uint8_t* __restrict__ wra, cons
             for (int ct = 0; ct < CT; ++ct) {
                 if (ct >= nct) break;
                 const uint32_t* rec = x_base + ((int64_t) u * ntile + (col0 >> 3) + ct) * 72;
-                q[ct] = *reinterpret_cast<const uint2*>(rec + (g * 4 + t) * 2);
-                d[ct] = *reinterpret_cast<const float2*>(rec + 64 + 2 * t);
+                q[ct] = __ldg(reinterpret_cast<const uint2*>(rec + (g * 4 + t) * 2));
+                d[ct] = __ldg(reinterpret_cast<const float2*>(rec + 64 + 2 * t));
             }
             uint32_t a0[4], a1[4];
             a0[0] = mxmma::e4m3x2_half2(wa0);
@@ -136,7 +136,14 @@ __device__ __forceinline__ void mx_pk_loop(const uint8_t* __restrict__ wra, cons
 }
 #endif
 
-// Activation reads must remain coherent with the producer after pdl_wait().
+// Read-only loads can move before a grid dependency wait. Use coherent reads
+// of the activations when an independent weight prefetch precedes the wait.
+template <bool COHERENT, class T>
+__device__ __forceinline__ T mx_input(const T* p) {
+    if constexpr (COHERENT) return *p;
+    else return __ldg(p);
+}
+
 /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
 /// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
@@ -145,7 +152,7 @@ __device__ __forceinline__ void mx_pk_loop(const uint8_t* __restrict__ wra, cons
 /// STAGE = 1 (MXFP8, 16 rows, non-gather, non-paired): stages the first iteration's read-only weight loads before
 /// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = 1.
 /// PK: the activations are the packed records of native_mxfp8_pack_act, read as two 8-byte loads a column tile.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false,
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false,
           int STAGE = 0, bool PAIRS = false, bool PK = false>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
@@ -235,12 +242,12 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 if (ct > 0 && col0 + 8 * ct >= ncols) break;
-                const uint32_t q0 = xg[ct] ? xg[ct][9 * u + 1 + t] : 0u;
-                const uint32_t q1 = xg[ct] ? xg[ct][9 * u + 5 + t] : 0u;
+                const uint32_t q0 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 1 + t) : 0u;
+                const uint32_t q1 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 5 + t) : 0u;
                 const float d0 =
-                    x0[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u))) : 0.0f;
+                    x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
                 const float d1 =
-                    x1[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u))) : 0.0f;
+                    x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
                 float c[4];
                 uint32_t b00, b01, b10, b11;
                 mxmma::s8x4_half2(q0, b00, b01);
@@ -279,13 +286,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
         } else if constexpr (TY == 46) {
             const uint8_t* ba = wra + (u >> 2) * kMxBlock;
             const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
-            // One column tile reads the payload once. Gathered rows can recur across columns.
-            const auto payload = [](const uint8_t* p) {
-                if constexpr (CT == 1 && !GATHER) return __ldcs(reinterpret_cast<const uint32_t*>(p));
-                else return ld_mx_u32<WPB>(p);
-            };
-            const uint32_t wa0 = payload(qa);
-            const uint32_t wa1 = payload(qa + 16);
+            const uint32_t wa0 = ld_mx_u32<WPB>(qa);
+            const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
             a0[0] = mxmma::e4m3x2_half2(wa0);
             a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
             a1[0] = mxmma::e4m3x2_half2(wa1);
@@ -295,8 +297,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             if constexpr (RPB == 16) {
                 const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
                 const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
-                const uint32_t wb0 = payload(qb);
-                const uint32_t wb1 = payload(qb + 16);
+                const uint32_t wb0 = ld_mx_u32<WPB>(qb);
+                const uint32_t wb1 = ld_mx_u32<WPB>(qb + 16);
                 a0[1] = mxmma::e4m3x2_half2(wb0);
                 a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
                 a1[1] = mxmma::e4m3x2_half2(wb1);
@@ -356,14 +358,14 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             float d0, d1;
             if constexpr (PK) {   // the packed activations: one 8-byte load of the lane's two q words, one of its two scales
                 const uint32_t* rec = x_base + ((int64_t) u * ((ncols + 7) >> 3) + (col0 >> 3) + ct) * 72;
-                const uint2 qq = *reinterpret_cast<const uint2*>(rec + (g * 4 + t) * 2);
-                const float2 dd = *reinterpret_cast<const float2*>(rec + 64 + 2 * t);
+                const uint2 qq = mx_input<COHERENT_X>(reinterpret_cast<const uint2*>(rec + (g * 4 + t) * 2));
+                const float2 dd = mx_input<COHERENT_X>(reinterpret_cast<const float2*>(rec + 64 + 2 * t));
                 q0 = qq.x; q1 = qq.y; d0 = dd.x; d1 = dd.y;
             } else {
-                q0 = xg[ct] ? xg[ct][9 * u + 1 + t] : 0u;
-                q1 = xg[ct] ? xg[ct][9 * u + 5 + t] : 0u;
-                d0 = x0[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u))) : 0.0f;
-                d1 = x1[ct] ? __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u))) : 0.0f;
+                q0 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 1 + t) : 0u;
+                q1 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 5 + t) : 0u;
+                d0 = x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
+                d1 = x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
             }
             float c[4];
             if constexpr (TY == 46) {
@@ -494,7 +496,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
     if constexpr (Width) n_in = Width;
     (void) n_out;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, 0, PAIRS, PK>(
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536), 0, PAIRS, PK>(
         W, X, Y, n_in, ncols, x_col_words, (int64_t) ld_y, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
         (int) threadIdx.x, s_part);
 }
@@ -514,7 +516,7 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
     if constexpr (STAGE == 0) pdl_wait();
     const int tid = (int) threadIdx.x, h = tid / kG;
     const int row0 = (int) blockIdx.x * kR;
-    mx_mmvq_stage<46, CT, WPB, false, 16, false, STAGE>(
+    mx_mmvq_stage<46, CT, WPB, false, 16, false, true, STAGE>(
         W + (int64_t) (row0 + 16 * h) * row_bytes<46>(n_in), X, s_y + 16 * h, n_in, ncols,
         (int64_t) (n_in / 32) * 9, kR, 0, 0, tid - h * kG, s_part[h]);
     __syncthreads();

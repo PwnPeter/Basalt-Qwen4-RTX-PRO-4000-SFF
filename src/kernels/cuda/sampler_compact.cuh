@@ -6,7 +6,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kCompactVocab = 262144;
+constexpr int kCompactVocab = kCompactMaxVocab;
 constexpr int kCompactThreads = 128;
 constexpr int kCompactGroups = 512;
 constexpr int kCompactCap = 1024;
@@ -20,7 +20,7 @@ struct CompactRow {
     unsigned cut;
     int n;
 };
-static_assert(sizeof(CompactRow) <= 3072 * sizeof(float));
+static_assert(sizeof(CompactRow) <= kCompactRowScratchBytes);
 
 template <typename T>
 __device__ __forceinline__ T compact_sort(T x, T* shared, int n) {
@@ -52,14 +52,15 @@ __device__ __forceinline__ unsigned compact_min(unsigned x) {
 }
 
 __global__ void __launch_bounds__(kCompactThreads)
-compact_peaks(const float* __restrict__ logits, const SamplerParams p, CompactRow* __restrict__ rows) {
+compact_peaks(const float* __restrict__ logits, int vocab, const __grid_constant__ SamplerParams p,
+              CompactRow* __restrict__ rows) {
     const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
-    const float* l = logits + (size_t) t * kCompactVocab;
+    const float* l = logits + (size_t) t * vocab;
     unsigned v = 0xffffffffu;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int id = (b + j * kCompactGroups) * kCompactThreads + i;
-        v = min(v, wide_key(masked_logit(l, id, p)));
+        if (id < vocab) v = min(v, wide_key(masked_logit(l, id, p)));
     }
     v = compact_min(v);
     __shared__ unsigned peak[4];
@@ -70,7 +71,7 @@ compact_peaks(const float* __restrict__ logits, const SamplerParams p, CompactRo
 
 template <bool bounded, bool nucleus = false>
 __global__ void __launch_bounds__(kCompactGroups)
-compact_limit(CompactRow* rows, const SamplerParams p) {
+compact_limit(CompactRow* rows, const __grid_constant__ SamplerParams p) {
     CompactRow& r = rows[blockIdx.x];
     const int i = threadIdx.x;
     __shared__ unsigned tmp[kCompactGroups];
@@ -110,16 +111,17 @@ __device__ __forceinline__ void compact_append(CompactRow& r, unsigned k, unsign
 }
 
 __global__ void __launch_bounds__(kCompactThreads)
-compact_collect(const float* __restrict__ logits, const SamplerParams p, CompactRow* __restrict__ rows) {
+compact_collect(const float* __restrict__ logits, int vocab, const __grid_constant__ SamplerParams p,
+                CompactRow* __restrict__ rows) {
     const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
     CompactRow& r = rows[t];
     const unsigned cut = r.cut;
     if (r.peak[b] > cut) return;
-    const float* l = logits + (size_t) t * kCompactVocab;
+    const float* l = logits + (size_t) t * vocab;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int id = (b + j * kCompactGroups) * kCompactThreads + i;
-        const unsigned k = wide_key(masked_logit(l, id, p));
+        const unsigned k = id < vocab ? wide_key(masked_logit(l, id, p)) : 0xff800000u;
         compact_append(r, k, cut, id);
     }
 }
@@ -134,20 +136,20 @@ static_assert(kMassGroups * kMassThreads * 4 == kCompactVocab);
 static_assert(kMassGroups * 2 == kCompactGroups);
 
 __global__ void __launch_bounds__(kMassThreads)
-compact_mass(const float* __restrict__ logits, const SamplerParams p, CompactRow* rows) {
+compact_mass(const float* __restrict__ logits, int vocab, const __grid_constant__ SamplerParams p, CompactRow* rows) {
     const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, lane = i & 31;
     CompactRow& r = rows[t];
     const float mx = wide_value(r.cut);
     if (!isfinite(mx)) return;
     // Without a floor, -8 only bounds the trial prefix. The mass check decides whether it suffices.
     const unsigned cut = wide_key(mx + (p.min_p > 0.f ? logf(p.min_p) : -8.f));
-    const float* l = logits + (size_t) t * kCompactVocab;
+    const float* l = logits + (size_t) t * vocab;
     double sum = 0.;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int id = (b + j * kMassGroups) * kMassThreads + i;
-        const unsigned k = wide_key(masked_logit(l, id, p));
-        sum += exp((double) wide_value(k) - (double) mx);
+        const unsigned k = id < vocab ? wide_key(masked_logit(l, id, p)) : 0xff800000u;
+        if (id < vocab) sum += exp((double) wide_value(k) - (double) mx);
         compact_append(r, k, cut, id);
     }
 #pragma unroll
@@ -215,7 +217,7 @@ __device__ __forceinline__ int compact_nucleus(const CompactRow& r, const Sample
 
 template <bool bounded, bool nucleus = false>
 __global__ void __launch_bounds__(kCompactCap)
-compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __restrict__ out) {
+compact_draw(const CompactRow* __restrict__ rows, const __grid_constant__ SamplerParams p, int* __restrict__ out) {
     const int i = threadIdx.x, t = blockIdx.x;
     const CompactRow& r = rows[t];
     int n = r.n;
@@ -342,12 +344,14 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
 
 bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerParams& p,
                         int* out, void* scratch, size_t bytes, void* stream) {
+    const bool full_list = p.top_k <= 0 || p.top_k >= vocab;
     const bool bounded = p.top_k > 32 && p.top_k <= kSamplerNarrowMax &&
                          p.top_p > 0.f && p.top_p <= 1.f && p.min_p >= 0.f && p.min_p <= 1.f;
-    const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
-    const bool nucleus = p.top_k <= 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
+    const bool floor = full_list && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
+    const bool nucleus = full_list && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
                          p.min_p <= 1.f && p.min_keep == 1 && !p.logit_bias;
-    if ((!bounded && !floor && !nucleus) || vocab != kCompactVocab || rows < 1 || rows > kCompactMaxRows ||
+    if ((!bounded && !floor && !nucleus) || vocab <= kSamplerNarrowMax || vocab > kCompactVocab ||
+        rows < 1 || rows > kCompactMaxRows ||
         !logits || !out || !scratch || (uintptr_t) scratch % alignof(CompactRow) ||
         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
@@ -358,16 +362,16 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const cudaStream_t s = (cudaStream_t) stream;
     CompactRow* r = (CompactRow*) scratch;
     const dim3 grid(kCompactGroups, rows);
-    compact_peaks<<<grid, kCompactThreads, 0, s>>>(logits, p, r);
+    compact_peaks<<<grid, kCompactThreads, 0, s>>>(logits, vocab, p, r);
     if (nucleus) {
         compact_limit<false, true><<<rows, kCompactGroups, 0, s>>>(r, p);
-        compact_mass<<<dim3(kMassGroups, rows), kMassThreads, 0, s>>>(logits, p, r);
+        compact_mass<<<dim3(kMassGroups, rows), kMassThreads, 0, s>>>(logits, vocab, p, r);
         compact_draw<false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
         return true;
     }
     if (bounded) compact_limit<true><<<rows, kCompactGroups, 0, s>>>(r, p);
     else compact_limit<false><<<rows, kCompactGroups, 0, s>>>(r, p);
-    compact_collect<<<grid, kCompactThreads, 0, s>>>(logits, p, r);
+    compact_collect<<<grid, kCompactThreads, 0, s>>>(logits, vocab, p, r);
     if (bounded) compact_draw<true><<<rows, kCompactCap, 0, s>>>(r, p, out);
     else compact_draw<false><<<rows, kCompactCap, 0, s>>>(r, p, out);
     return true;

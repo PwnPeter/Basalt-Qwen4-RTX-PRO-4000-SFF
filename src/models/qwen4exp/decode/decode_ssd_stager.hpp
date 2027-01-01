@@ -88,6 +88,8 @@ inline int coalesce_ssd_extents(SsdExpertReq* reqs, int n, size_t max_span_bytes
 class DecodeReadQueue {
 public:
     static constexpr int kDepth = prefill::kDecodeUncappedIoThreads;
+    static constexpr int kMaxCoalesceCount = 4;
+    static constexpr size_t kMaxCoalesceBytes = 16u << 20;
 
     struct Read {
         uint8_t* dst;
@@ -101,24 +103,89 @@ public:
         int index;
     };
 
-    /// Sorts only the I/O requests by ascending `(fd, off)` for sequential NVMe LBAs while preserving each slot's owner.
+    /// Registers a page-aligned host slab for Linux `io_uring` `IORING_OP_READ_FIXED`. Callers must call
+    /// `unregister_buffers()` or `clear()` before freeing registered memory.
+    void register_buffer(void* base, size_t bytes) {
+        if (base == nullptr || bytes == 0) return;
+        for (const auto& b : reg_bufs_)
+            if (b.base == base && b.length == bytes) return;
+        reg_bufs_.push_back(platform::FixedBuffer{base, bytes});
+        if (file_ && file_->is_open()) (void) file_->register_buffers(reg_bufs_.data(), reg_bufs_.size());
+    }
+
+    void unregister_buffers() {
+        if (file_ && file_->is_open()) file_->unregister_buffers();
+        reg_bufs_.clear();
+    }
+
+    void clear() {
+        unregister_buffers();
+        if (file_) file_->close();
+        identity_.clear();
+        depth_ = 0;
+        direct_ = false;
+    }
+
+    /// Sorts the I/O requests by ascending `(fd, off)` for sequential NVMe LBAs while preserving each slot's owner.
+    /// When `coalesce_slot_stride > 0`, adjacent contiguous-LBA requests whose destination buffers are contiguous at
+    /// `coalesce_slot_stride` are coalesced into one aligned direct read (up to 4 slots / 16 MiB).
     template<class Complete>
     void run_ordered(Slot* slots, int count, const prefill::DecodeIoBudgetConfig& cfg, prefill::IoBudgetPacer& pacer,
-                     Complete complete) {
+                     Complete complete, size_t coalesce_slot_stride = 0) {
         if (count <= 0 || count > kDepth) return;
         std::sort(slots, slots + count, [](const Slot& a, const Slot& b) {
             return a.fd != b.fd ? a.fd < b.fd : a.read.off < b.read.off;
         });
+        struct RunSpan {
+            int first = 0;
+            int count = 0;
+            uint64_t off0 = 0;
+        };
         Read reads[kDepth];
+        RunSpan spans[kDepth];
         for (int first = 0; first < count;) {
-            int n = 0;
-            while (first + n < count && slots[first + n].fd == slots[first].fd) {
-                reads[n] = slots[first + n].read;
-                ++n;
+            const int fd = slots[first].fd;
+            int group_end = first;
+            while (group_end < count && slots[group_end].fd == fd) ++group_end;
+            int n_reads = 0;
+            for (int at = first; at < group_end;) {
+                const Read& r0 = slots[at].read;
+                uint64_t off0 = r0.off;
+                uint64_t prev_end = r0.off + r0.bytes;
+                size_t total_bytes = r0.bytes;
+                int span_n = 1;
+                if (coalesce_slot_stride > 0 && r0.dst != nullptr && r0.bytes > 0) {
+                    const uint64_t off0_aligned = off0 & ~(uint64_t) (kStageAlign - 1);
+                    const size_t pad0 = (-(uintptr_t) r0.dst) & (kStageAlign - 1);
+                    while (span_n < kMaxCoalesceCount && at + span_n < group_end) {
+                        const Read& rm = slots[at + span_n].read;
+                        if (rm.dst != r0.dst + (size_t) span_n * coalesce_slot_stride) break;
+                        if (rm.bytes == 0 || rm.off < prev_end || rm.off - prev_end > kStageAlign) break;
+                        const uint64_t cand_end = rm.off + rm.bytes;
+                        if (cand_end < off0_aligned || cand_end - off0_aligned > UINT32_MAX - kStageAlign) break;
+                        const size_t cand_span = (size_t) (cand_end - off0);
+                        const size_t cand_read = round_up_align((size_t) (cand_end - off0_aligned));
+                        if (cand_read > kMaxCoalesceBytes) break;
+                        if (pad0 + cand_read > (size_t) (span_n + 1) * coalesce_slot_stride) break;
+                        total_bytes = cand_span;
+                        prev_end = cand_end;
+                        ++span_n;
+                    }
+                }
+                reads[n_reads] = {r0.dst, off0, total_bytes};
+                spans[n_reads] = {at, span_n, off0};
+                ++n_reads;
+                at += span_n;
             }
-            run(slots[first].fd, reads, n, cfg, pacer, [](int) { return true; },
-                [&](int i, const uint8_t* data, bool) { complete(slots[first + i].index, data); });
-            first += n;
+            run(fd, reads, n_reads, cfg, pacer, [](int) { return true; },
+                [&](int i, const uint8_t* data, bool) {
+                    const RunSpan& sp = spans[i];
+                    for (int m = 0; m < sp.count; ++m) {
+                        const Slot& sl = slots[sp.first + m];
+                        complete(sl.index, data + (sl.read.off - sp.off0));
+                    }
+                });
+            first = group_end;
         }
     }
 
@@ -203,6 +270,7 @@ private:
             return true;
         if (!file_) file_ = std::make_unique<platform::DirectFile>();
         if (!file_->open("decode experts", err, depth, platform::FileCache::Bypass, fd)) return false;
+        if (!reg_bufs_.empty()) (void) file_->register_buffers(reg_bufs_.data(), reg_bufs_.size());
         identity_ = std::move(id);
         depth_ = depth;
         direct_ = file_->bypasses_cache();
@@ -210,6 +278,7 @@ private:
     }
 
     std::unique_ptr<platform::DirectFile> file_;
+    std::vector<platform::FixedBuffer> reg_bufs_;
     std::string identity_;
     int depth_ = 0;
     bool direct_ = false;
@@ -228,6 +297,8 @@ public:
         }
         cv_.notify_all();
         if (reader_.joinable()) reader_.join();
+        waves_.clear();
+        promotions.clear();
         free_banks();
     }
     DecodeSsdStager(const DecodeSsdStager&) = delete;
@@ -242,12 +313,15 @@ public:
         cv_.wait(lk, [&] { return reading_ < 0; });
         const size_t stride = basalt::core::staged_buffer_bytes(max_blob_bytes);
         if (bank_[0] == nullptr || stride > slot_stride_) {
+            waves_.unregister_buffers();
             free_banks();
             for (uint8_t*& bank : bank_) {
                 bank = (uint8_t*) platform::DirectFile::alloc_aligned((size_t) kWaveSlots * stride);
                 if (bank == nullptr) { free_banks(); return false; }
             }
             slot_stride_ = stride;
+            waves_.register_buffer(bank_[0], (size_t) kWaveSlots * slot_stride_);
+            waves_.register_buffer(bank_[1], (size_t) kWaveSlots * slot_stride_);
         }
         max_blob_bytes_ = std::max(max_blob_bytes_, max_blob_bytes);
         io_cfg_ = cfg;

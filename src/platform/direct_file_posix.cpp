@@ -31,6 +31,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
     defined(IO_URING_OP_SUPPORTED)
 #define BASALT_HAS_IO_URING 1
@@ -93,8 +94,11 @@ struct DirectFile::Impl {
 
         bool active = false;
         bool fixed_file = false;
+        bool read_fixed_ok = false;
+        bool fixed_bufs = false;
         bool poll_add_ok = false;
         bool evfd_poll_armed = false;
+        std::vector<FixedBuffer> reg_bufs;
         int ring_fd = -1;
         int evfd = -1;
         void* sq_ptr = MAP_FAILED;
@@ -144,6 +148,8 @@ struct DirectFile::Impl {
             }
             poll_add_ok = probe->ops_len > IORING_OP_POLL_ADD &&
                           (probe->ops[IORING_OP_POLL_ADD].flags & IO_URING_OP_SUPPORTED) != 0;
+            read_fixed_ok = probe->ops_len > IORING_OP_READ_FIXED &&
+                            (probe->ops[IORING_OP_READ_FIXED].flags & IO_URING_OP_SUPPORTED) != 0;
             if (target_fd >= 0 &&
                 ::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_FILES, &target_fd, 1) == 0) {
                 fixed_file = true;
@@ -214,21 +220,57 @@ struct DirectFile::Impl {
             return true;
         }
 
+        bool register_fixed_buffers(const FixedBuffer* bufs, size_t count) {
+            unregister_fixed_buffers();
+            if (!active || !read_fixed_ok || ring_fd < 0 || !bufs || count == 0 || count > 1024) return false;
+            const uint32_t align = DirectFile::alignment();
+            std::vector<struct iovec> iovs(count);
+            for (size_t i = 0; i < count; ++i) {
+                const auto base = reinterpret_cast<uintptr_t>(bufs[i].base);
+                if (!bufs[i].base || !bufs[i].length || (base % align) || (bufs[i].length % align) ||
+                    base > UINTPTR_MAX - bufs[i].length) return false;
+                iovs[i] = {bufs[i].base, bufs[i].length};
+            }
+            if (::syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_BUFFERS, iovs.data(), (unsigned) count) != 0)
+                return false;
+            reg_bufs.assign(bufs, bufs + count);
+            fixed_bufs = true;
+            return true;
+        }
+
+        void unregister_fixed_buffers() {
+            if (fixed_bufs && ring_fd >= 0)
+                (void) ::syscall(__NR_io_uring_register, ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+            fixed_bufs = false;
+            reg_bufs.clear();
+        }
+
+        int find_fixed_buf(const void* addr, uint32_t len) const {
+            if (!fixed_bufs || !addr || len == 0) return -1;
+            const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+            if (p > UINTPTR_MAX - len) return -1;
+            for (size_t i = 0; i < reg_bufs.size(); ++i) {
+                const uintptr_t b = reinterpret_cast<uintptr_t>(reg_bufs[i].base);
+                if (p >= b && p + len <= b + reg_bufs[i].length) return (int) i;
+            }
+            return -1;
+        }
+
         void push_read_sqe(int fd, uint32_t id) {
             const uint32_t idx = sq_tail_local & *sq_mask;
             struct io_uring_sqe& sqe = sqes[idx];
             std::memset(&sqe, 0, sizeof sqe);
             const Req& r = reqs[id];
-            sqe.opcode = IORING_OP_READ;
-            if (fixed_file) {
-                sqe.flags = IOSQE_FIXED_FILE;
-                sqe.fd = 0;
-            } else {
-                sqe.fd = fd;
-            }
+            uint8_t* const ptr = static_cast<uint8_t*>(r.buffer) + r.done;
+            const uint32_t rem = r.length - r.done;
+            const int bidx = find_fixed_buf(ptr, rem);
+            sqe.opcode = bidx >= 0 ? IORING_OP_READ_FIXED : IORING_OP_READ;
+            if (bidx >= 0) sqe.buf_index = (uint16_t) bidx;
+            sqe.flags = fixed_file ? IOSQE_FIXED_FILE : 0;
+            sqe.fd = fixed_file ? 0 : fd;
             sqe.off = r.offset + r.done;
-            sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(static_cast<uint8_t*>(r.buffer) + r.done);
-            sqe.len = r.length - r.done;
+            sqe.addr = (uint64_t) reinterpret_cast<uintptr_t>(ptr);
+            sqe.len = rem;
             sqe.user_data = (uint64_t) id;
             sq_array[idx] = idx;
             ++sq_tail_local;
@@ -398,6 +440,7 @@ struct DirectFile::Impl {
                 std::lock_guard<std::mutex> lk(wake_mu);
                 if (evfd >= 0) { ::close(evfd); evfd = -1; }
             }
+            unregister_fixed_buffers();
             if (sqe_ptr != MAP_FAILED) { ::munmap(sqe_ptr, sqe_sz); sqe_ptr = MAP_FAILED; }
             if (cq_ptr != MAP_FAILED && cq_ptr != sq_ptr) ::munmap(cq_ptr, cq_sz);
             cq_ptr = MAP_FAILED;
@@ -412,6 +455,7 @@ struct DirectFile::Impl {
             inflight_io = 0;
             submit_error = 0;
             fixed_file = false;
+            read_fixed_ok = false;
             poll_add_ok = false;
             evfd_poll_armed = false;
             reqs.clear();
@@ -439,6 +483,7 @@ struct DirectFile::Impl {
     static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
     static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
     size_t own_depth = kOwnDepth;
+    std::vector<FixedBuffer> reg_bufs;                   // fixed buffers mirrored to lazily started shard rings
     std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
     bool shards_tried = false;
     size_t next_shard = 0;
@@ -504,6 +549,7 @@ struct DirectFile::Impl {
             while (shards.size() < kShards) {
                 auto s = std::make_unique<Shard>();
                 if (!s->ring.init(kShardDepth, fd)) return;
+                if (!reg_bufs.empty()) (void) s->ring.register_fixed_buffers(reg_bufs.data(), reg_bufs.size());
                 shards.push_back(std::move(s));
                 Shard* p = shards.back().get();
                 p->thread = std::thread([this, p] { shard_loop(*p); });
@@ -516,7 +562,7 @@ struct DirectFile::Impl {
         }
     }
 
-    void stop_rings() {
+    void stop_shards_only() {
         for (auto& s : shards) {
             { std::lock_guard<std::mutex> lk(s->mu); s->stop = true; }
             s->ring.nudge();
@@ -528,6 +574,11 @@ struct DirectFile::Impl {
         shards.clear();
         shards_tried = false;
         next_shard = 0;
+    }
+
+    void stop_rings() {
+        stop_shards_only();
+        reg_bufs.clear();
         outstanding = 0;
         burst_reads = 0;
         own_depth = kOwnDepth;
@@ -789,6 +840,38 @@ size_t DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::stri
     if (accepted == 1) impl_->cv_work.notify_one();
     else impl_->cv_work.notify_all();
     return accepted;
+}
+
+bool DirectFile::register_buffers(const FixedBuffer* bufs, size_t count) {
+    if (!is_open() || !bufs || count == 0 || count > 1024) return false;
+#if defined(BASALT_HAS_IO_URING)
+    if (!impl_->uring.active || !impl_->uring.read_fixed_ok || impl_->outstanding != 0 || impl_->uring.inflight_io != 0)
+        return false;
+    impl_->stop_shards_only();
+    if (!impl_->uring.register_fixed_buffers(bufs, count)) { impl_->reg_bufs.clear(); return false; }
+    impl_->reg_bufs.assign(bufs, bufs + count);
+    return true;
+#else
+    (void) bufs; (void) count;
+    return false;
+#endif
+}
+
+void DirectFile::unregister_buffers() {
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->outstanding != 0 || impl_->uring.inflight_io != 0) return;
+    impl_->stop_shards_only();
+    impl_->uring.unregister_fixed_buffers();
+    impl_->reg_bufs.clear();
+#endif
+}
+
+bool DirectFile::has_registered_buffers() const {
+#if defined(BASALT_HAS_IO_URING)
+    return impl_->uring.active && impl_->uring.fixed_bufs;
+#else
+    return false;
+#endif
 }
 
 bool DirectFile::write_all(uint64_t offset, const void* buffer, uint64_t length, std::string& err) {

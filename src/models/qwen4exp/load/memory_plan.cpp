@@ -30,6 +30,7 @@
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "elastic_plan.hpp"
 #include "late_bytes.hpp"
+#include "partial_vram_reclaim.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
@@ -791,7 +792,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const generate::LateBytes sized = generate::late_bytes(la, rows, graph_budget, false);   // what the cache is sized beside
     const generate::LateBytes held = generate::late_bytes(la, rows, graph_budget, true);    // what is out when the floor is held
-    c.runtime = serve::kPromptHandleBytes + sized.held() + sized.first + batch_first;
+    uint64_t sized_first = sized.first;
+    if (!split && !peer && n_cards == 1) {
+        const int64_t pre_room =
+            sizing_free - (int64_t) (c.reserve + sized.held() + sized_first + batch_first);
+        const int64_t pre_slots = generate::slots_within_budget(profile_blobs, pre_room, slot);
+        if (pre_slots < ranked) {
+            const generate::PartialVramReclaim pr = generate::compute_partial_vram_reclaim(generate::PartialVramReclaimInput{
+                /*single_gpu=*/true,
+                /*serve=*/o.serve,
+                /*auto_cache=*/o.expert_cache < 0,
+                /*elastic_kv=*/kv_floor_elastic > 0,
+                /*partial_resident=*/true,
+                /*vram_reserve_given=*/o.vram_reserve_given,
+                /*current_reserve_mib=*/(int) (c.reserve / kMiB),
+                /*lb_first_bytes=*/(int64_t) sized_first,
+            });
+            if (pr.reclaimed_first_bytes > 0) sized_first -= (uint64_t) pr.reclaimed_first_bytes;
+            if (pr.reclaimed_reserve_bytes > 0) c.reserve = (uint64_t) pr.new_reserve_mib * kMiB;
+        }
+    }
+    c.runtime = serve::kPromptHandleBytes + sized.held() + sized_first + batch_first;
 
     int64_t on_gpus_full = 0;
     if (split) {
@@ -811,7 +832,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             // cache down to the lowest segment that leaves a prompt loan its slots (lowest_cut); the cache's own size cancels
             const int64_t cache_slots = std::clamp<int64_t>(
                 generate::slots_within_budget(profile_blobs,
-                                              sizing_free - (int64_t) (c.reserve + sized.held() + sized.first), slot),
+                                              sizing_free - (int64_t) (c.reserve + sized.held() + sized_first), slot),
                 0, cap);
             const int64_t cut = loan_cut(r, g, want, cache_slots, profile_blobs, slot, kv_unbacked,
                                          (int64_t) c.reserve, slot_windows ? (int64_t) serve::kGraphHeadroom : 0);

@@ -208,7 +208,7 @@ template <bool TAB>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, float freq_scale, float corr_low, float corr_high,
                             float ext_factor, float mscale, const int32_t* __restrict__ mtab,
-                            basalt::kernels::RopeTab rt) {
+                            const __grid_constant__ basalt::kernels::RopeTab rt) {
     const int64_t row = blockIdx.x;             // t * heads + h
     const int pair = threadIdx.x;               // 0..31
     const int64_t t = row / heads, h = row % heads;
@@ -230,7 +230,8 @@ template <bool TAB, class ST, class DT>
 __global__ void norm_rope_kernel(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld,
                                  int64_t d_hs, const float* __restrict__ w, int64_t heads, float eps, int64_t pos0,
                                  float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                                 float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt, int cols, unsigned rows) {
+                                 float mscale, const int32_t* __restrict__ mtab,
+                                 const __grid_constant__ basalt::kernels::RopeTab rt, int cols, unsigned rows) {
     // Each warp keeps one head in registers. Reduce each group of 32 columns as in the block
     // reduction, then combine the eight partials in the same XOR order, padding with zero.
     const unsigned r = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -251,10 +252,13 @@ __global__ void norm_rope_kernel(const ST* src, int64_t s_ld, int64_t s_hs, DT* 
 #pragma unroll
         for (int i = 0; i < stride; ++i) partial[i] += partial[i + stride];
     const float s = rsqrtf(partial[0] / (float) cols + eps);
+    const float v0 = c < cols ? s * v[0] * w[c] : 0.f;
+    const float v1 = 32 + c < cols ? s * v[1] * w[32 + c] : 0.f;
+    // Emit unrotated columns [64, cols) before the transcendental RoPE path so v[2..7] do not stay live across powf/sincosf.
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 2; i < 8; ++i) {
         const int col = i * 32 + c;
-        if (col < cols) v[i] = s * v[i] * w[col];
+        if (col < cols) st_el(o + col, s * v[i] * w[col]);
     }
     const int pair = c;
     float cs, sn;
@@ -265,10 +269,8 @@ __global__ void norm_rope_kernel(const ST* src, int64_t s_ld, int64_t s_hs, DT* 
         basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                            pair, cs, sn);
     }
-    st_el(o + c, v[0] * cs - v[1] * sn);
-    st_el(o + c + 32, v[0] * sn + v[1] * cs);
-#pragma unroll
-    for (int i = 2; i < 8; ++i) if (i * 32 + c < cols) st_el(o + i * 32 + c, v[i]);
+    st_el(o + c, v0 * cs - v1 * sn);
+    st_el(o + c + 32, v0 * sn + v1 * cs);
 }
 
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T, int64_t nh) {
@@ -292,7 +294,8 @@ template <class KT>
 __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage, int n_head_kv) {
+                                 const __grid_constant__ basalt::kernels::KvHostPools host,
+                                 const __grid_constant__ basalt::kernels::KvHostPools stage, int n_head_kv) {
     const int64_t t = blockIdx.x;
     const int kvh = blockIdx.y, g = blockIdx.z >> 1;
     const bool is_v = (blockIdx.z & 1) != 0;

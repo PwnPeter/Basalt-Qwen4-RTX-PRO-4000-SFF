@@ -15,7 +15,7 @@ namespace {
 
 __global__ void __launch_bounds__(1024)
 sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                         int history_len, const SamplerParams p, int* __restrict__ out,
+                         int history_len, const __grid_constant__ SamplerParams p, int* __restrict__ out,
                          const int* __restrict__ query, int nq, float* __restrict__ qprob) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
@@ -155,7 +155,8 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 /// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
+                          int history_len, const __grid_constant__ SamplerParams p, int k, int n_blocks,
+                          int2* __restrict__ cand) {
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
@@ -237,8 +238,9 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 /// **SPLIT STAGE 2: ONE WARP PER ROW MERGES THE BLOCK LISTS, THEN RUNS THE TAIL.**  The row's lists (at most 64 x
 /// 64 entries, 32 KB) are copied to shared memory, merged into the row's top_k list, and `sampled_tail_warp` picks.
 __global__ void __launch_bounds__(32)
-sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab, const SamplerParams p, int k,
-                           int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob) {
+sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vocab,
+                           const __grid_constant__ SamplerParams p, int k, int* __restrict__ out,
+                           const int* __restrict__ query, int nq, float* __restrict__ qprob) {
     const int t = blockIdx.x;
     const int lane = (int) threadIdx.x;
     __shared__ int2 lists[kSplitMaxBlocks * kSelMax];
@@ -265,8 +267,9 @@ sampler_split_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_vo
 template <int kPer, int kWarps>
 __global__ void __launch_bounds__(kWarps * 32)
 sampler_fused_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
-                     const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
-                     int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob) {
+                     const __grid_constant__ SamplerParams p, int k, int n_blocks, int2* __restrict__ cand,
+                     unsigned* __restrict__ done, int* __restrict__ out, const int* __restrict__ query, int nq,
+                     float* __restrict__ qprob) {
     constexpr int kWarpSpan = 32 * kPer;
     constexpr int kBlockSpan = kWarps * kWarpSpan;
     const int t = blockIdx.y;

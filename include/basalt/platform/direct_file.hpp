@@ -23,6 +23,11 @@ struct ReadRequest {
     uint64_t tag = 0;
 };
 
+struct FixedBuffer {
+    void* base = nullptr;
+    size_t length = 0;
+};
+
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
     uint32_t bytes = 0;    ///< bytes transferred (short only at end of file)
@@ -83,6 +88,14 @@ public:
     /// success; on failure sets `err` and leaves the remaining requests unqueued). Every accepted request produces
     /// exactly one completion.
     size_t submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
+
+    /// Registers caller-owned page-aligned buffers for Linux `io_uring` `IORING_OP_READ_FIXED`, avoiding per-read
+    /// kernel page pinning when subsequent reads land inside a registered range. Returns false (falling back
+    /// transparently to `IORING_OP_READ`) if unsupported, if reads are currently in flight, or if registration fails.
+    /// Callers must call `unregister_buffers()` or `close()` before freeing registered memory.
+    bool register_buffers(const FixedBuffer* bufs, size_t count);
+    void unregister_buffers();
+    bool has_registered_buffers() const;
 
     /// Synchronously write `length` bytes at `offset`. `offset`, `length` and `buffer` must be multiples of
     /// `alignment()` and `length > 0`. Fails if not opened via `create_rw`, unaligned, or on short/failed write.

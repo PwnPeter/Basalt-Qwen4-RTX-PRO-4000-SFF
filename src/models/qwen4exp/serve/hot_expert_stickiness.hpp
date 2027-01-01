@@ -28,13 +28,20 @@ public:
     static constexpr float kPromptDecay = 0.85f;
     static constexpr float kResidentReinforce = 1.15f;
     static constexpr float kHeatCap = 32.0f;
-    static constexpr float kStickyWeightBase = 0.45f;
+    static constexpr float kStickyWeightBase = 0.58f;
     static constexpr float kStickyWeightDualGpu = 0.70f;
-    static constexpr float kMaxBonusBase = 4.0f;
+    static constexpr float kMaxBonusBase = 5.5f;
     static constexpr float kMaxBonusDualGpu = 6.5f;
     static constexpr size_t kModerateMaxSsdSwaps = 8;
     static constexpr size_t kDualGpuMaxSsdSwaps = 4;
-    static constexpr size_t kMaxDirectSwaps = 32;   ///< experts an SSD reads well within one window
+    static constexpr size_t kMaxDirectSwaps = 32;   ///< cold-start experts an SSD reads well within one window
+    static constexpr size_t kWarmMaxDirectSwaps = 16;
+    static constexpr double kHitRateWarmThreshold = 0.75;
+    static constexpr double kHitRateHotThreshold = 0.86;
+    static constexpr double kHitRateSaturatedThreshold = 0.94;
+    static constexpr double kTopicShiftSampleCutoff = 0.55;
+    static constexpr double kTopicShiftDropMargin = 0.15;
+    static constexpr double kPromptHitRateDecay = 0.80;
 
     void configure(size_t total_experts, uint64_t ram_reserve_bytes) {
         sticky_heat_.assign(total_experts, 0.0f);
@@ -53,11 +60,32 @@ public:
             max_bonus_ = kMaxBonusBase;
             max_ssd_swaps_ = 0;   // uncapped when ram_reserve == 0
         }
+        hit_ewma_ = 0.0;
+        hit_samples_ = 0;
     }
 
     void reset() {
         std::fill(sticky_heat_.begin(), sticky_heat_.end(), 0.0f);
         std::fill(victim_bonus_.begin(), victim_bonus_.end(), 0.0f);
+        hit_ewma_ = 0.0;
+        hit_samples_ = 0;
+    }
+
+    /// Updates asymmetric EWMA resident hit rate (`hits / (hits + misses)`) so warm SSD steady-state smoothly throttles
+    /// redundant NVMe swap churn (preventing >90 C controller throttling) while dropping rapidly on topic shifts.
+    void observe_hit_rate(uint64_t hits_delta, uint64_t misses_delta, bool ssd_active) {
+        if (!ssd_active) return;
+        const uint64_t total = hits_delta + misses_delta;
+        if (total == 0) return;
+        const double sample = (double) hits_delta / (double) total;
+        if (hit_samples_ == 0) {
+            hit_ewma_ = sample;
+        } else if (sample < kTopicShiftSampleCutoff && sample + kTopicShiftDropMargin < hit_ewma_) {
+            hit_ewma_ = 0.50 * sample + 0.50 * hit_ewma_;
+        } else {
+            hit_ewma_ = 0.25 * sample + 0.75 * hit_ewma_;
+        }
+        ++hit_samples_;
     }
 
     /// Updates slow-decaying persistent heat from one adaptive round's routing counts before fast decay.
@@ -92,6 +120,7 @@ public:
             sticky_heat_[i] = h;
             victim_bonus_[i] = res ? std::min(max_bonus_, h * weight_) : 0.0f;
         }
+        if (hit_samples_ > 0) hit_ewma_ *= kPromptHitRateDecay;
     }
 
     /// Refreshes `victim_bonus_` against current `host_res` (e.g. after swaps moved experts in/out of VRAM).
@@ -107,10 +136,24 @@ public:
         return victim_bonus_;
     }
 
-    /// Caps per-round adaptive SSD swap bursts under `ram_reserve > 0` so decode never saturates shared LPDDR5X.
+    /// Caps per-round adaptive SSD swap bursts under `ram_reserve > 0` AND smoothly paces steady-state NVMe swap
+    /// volume once live hit-rate observations (`hit_samples_ > 0`) confirm the hot working set is resident, preventing
+    /// NVMe thermal throttling while preserving fast cold-start warmup and strict `<= max_ssd_swaps_` dual-GPU bounds.
     size_t effective_ssd_swap_cap(size_t cap, bool ssd_active) const {
-        if (!ssd_active || max_ssd_swaps_ == 0 || cap == 0) return cap;
-        return std::min(cap, max_ssd_swaps_);
+        if (!ssd_active || cap == 0) return cap;
+        size_t out = max_ssd_swaps_ > 0 ? std::min(cap, max_ssd_swaps_) : cap;
+        if (hit_samples_ > 0) {
+            if (max_ssd_swaps_ == 0) {
+                if (hit_ewma_ >= kHitRateSaturatedThreshold) out = std::min<size_t>(out, 2);
+                else if (hit_ewma_ >= kHitRateHotThreshold) out = std::min<size_t>(out, 4);
+                else if (hit_ewma_ >= kHitRateWarmThreshold) out = std::min<size_t>(out, 8);
+                else out = std::min<size_t>(out, 16);
+            } else {
+                if (hit_ewma_ >= kHitRateSaturatedThreshold) out = std::min<size_t>(out, 1);
+                else if (hit_ewma_ >= kHitRateHotThreshold) out = std::min<size_t>(out, 2);
+            }
+        }
+        return out;
     }
 
     /// A round's share of the swaps, and all it may take. Under `ram_reserve > 0` (`max_ssd_swaps_ > 0`), the SSD cap
@@ -123,16 +166,21 @@ public:
         return {base, cap};
     }
 
-    /// Back-to-back direct rounds are enabled only on unconstrained single-GPU hosts (`ram_reserve == 0`); under
-    /// `--ram-reserve-mib > 0` (dual-GPU SSD offload), keep the gentle 3-stage cadence to prevent NVMe thermal throttling.
+    /// Back-to-back direct rounds run during cold warmup on unconstrained single-GPU hosts (`ram_reserve == 0`); once
+    /// the working set is warm (`hit_ewma_ >= 0.75`) or under `--ram-reserve-mib > 0`, switch to the gentle 3-stage
+    /// cadence so the NVMe stays cool and holds peak decode throughput instead of thermally throttling.
     bool direct_round(bool ssd_active, size_t swaps, bool exchanges) const {
-        return ssd_active && max_ssd_swaps_ == 0 && !exchanges && swaps <= kMaxDirectSwaps;
+        if (!ssd_active || max_ssd_swaps_ != 0 || exchanges) return false;
+        if (hit_samples_ > 0) return hit_ewma_ < kHitRateWarmThreshold && swaps <= kWarmMaxDirectSwaps;
+        return swaps <= kMaxDirectSwaps;
     }
 
     std::span<const float> sticky_heat() const { return sticky_heat_; }
     float weight() const { return weight_; }
     float max_bonus() const { return max_bonus_; }
     size_t max_ssd_swaps() const { return max_ssd_swaps_; }
+    double hit_rate_ewma() const { return hit_ewma_; }
+    uint64_t hit_samples() const { return hit_samples_; }
 
 private:
     std::vector<float> sticky_heat_;
@@ -141,6 +189,8 @@ private:
     float weight_ = kStickyWeightBase;
     float max_bonus_ = kMaxBonusBase;
     size_t max_ssd_swaps_ = 0;
+    double hit_ewma_ = 0.0;
+    uint64_t hit_samples_ = 0;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

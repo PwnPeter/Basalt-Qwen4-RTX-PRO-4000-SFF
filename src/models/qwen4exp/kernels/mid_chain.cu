@@ -342,19 +342,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const int cq = qh * S + ltid, ck = qk + qh * S + ltid, cv = 2 * qk + head * S + col;
         const bool has_qk = rank < T;
         const int qk_last = rank + 4 < T ? rank + 4 : rank;
-        float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
-        {
+        float wq[4], wk[4], hq[3], hk[3];
+        if (has_qk) {
             const float* hist = a.state + (size_t) S * a.h_v * S;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                if (has_qk) { wq[j] = __ldg(a.conv_w + cq * 4 + j); wk[j] = __ldg(a.conv_w + ck * 4 + j); }
-                if (rg == 1) wv[j] = __ldg(a.conv_w + cv * 4 + j);
-            }
+            for (int j = 0; j < 4; ++j) { wq[j] = __ldg(a.conv_w + cq * 4 + j); wk[j] = __ldg(a.conv_w + ck * 4 + j); }
 #pragma unroll
-            for (int j = 0; j < 3; ++j) {
-                if (has_qk) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; }
-                if (rg == 1) hv[j] = hist[cv * 3 + j];
-            }
+            for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; }
         }
         const float gam = __ldg(a.gamma + col);
         if (p.rflag != 0) {   // this head's 24 qkv tiles and the alpha/beta producers, polled by one warp
@@ -415,6 +409,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             }
         }
         if (rg == 1) {
+            const float* hist = a.state + (size_t) S * a.h_v * S;
+            float wv[4], hv[3];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = __ldg(a.conv_w + cv * 4 + j);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) hv[j] = hist[cv * 3 + j];
 #pragma unroll
             for (int t = 0; t < TM; ++t) {
                 if (t >= T) break;

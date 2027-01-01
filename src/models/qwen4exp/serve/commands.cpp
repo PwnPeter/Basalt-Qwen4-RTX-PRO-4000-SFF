@@ -4,6 +4,7 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "../decode/decode_ssd_stager.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 #include "../../../program/tokenizer/unicode_flags.hpp"
@@ -201,6 +202,7 @@ Engine::~Engine() {
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
         for (cudaEvent_t& ev : xq_ring_ev_)
             if (ev != nullptr) { cudaEventDestroy(ev); ev = nullptr; }
+        if (drive.d.ssd_stager) drive.d.ssd_stager->promotions.unregister_buffers();
         if (xq_ring_ != nullptr) { cudaFreeHost(xq_ring_); xq_ring_ = nullptr; xq_ring_slot_ = 0; }
     }
     for (auto& st : stages) {

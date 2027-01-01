@@ -151,6 +151,7 @@ Verifier::~Verifier() {
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
+    if (compact_scratch_) cudaFree(compact_scratch_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_ad_) cudaFreeHost(h_ad_);
     if (h_segb_) cudaFreeHost(h_segb_);
@@ -222,6 +223,7 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    if (compact_scratch_) { cudaFree(compact_scratch_); compact_scratch_ = nullptr; compact_bytes_ = 0; }
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {

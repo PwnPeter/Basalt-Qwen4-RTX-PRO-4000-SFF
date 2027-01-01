@@ -333,9 +333,9 @@ __device__ __forceinline__ bool sort_claim_last_block(unsigned* __restrict__ don
 /// `sampler_split_merge_kernel` finds, so the same token and probabilities, bit for bit.
 __global__ void __launch_bounds__(kSortWarps * 32)
 sampler_sort_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
-                    const SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
-                    int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob,
-                    const SamplerParams* __restrict__ prow = nullptr) {
+                    const __grid_constant__ SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand,
+                    unsigned* __restrict__ done, int* __restrict__ out, const int* __restrict__ query, int nq,
+                    float* __restrict__ qprob, const SamplerParams* __restrict__ prow = nullptr) {
     // Rows of one launch with a SamplerParams each (prow, a device array over the rows): row t is a one-row call of its
     // own, so its draw index, history and output are the one-row launch's (tl = 0, out + t).  A greedy row is not sampled
     // here; its slot is the caller's.
@@ -570,9 +570,9 @@ __device__ __forceinline__ void sampler_sort64_stage(int t, int block_x, int war
 
 __global__ void __launch_bounds__(kSortWarps * 32)
 sampler_sort64_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
-                      const SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand, unsigned* __restrict__ done,
-                      int* __restrict__ out, const int* __restrict__ query, int nq, float* __restrict__ qprob,
-                      const SamplerParams* __restrict__ prow = nullptr) {
+                      const __grid_constant__ SamplerParams pv, int k, int n_blocks, int2* __restrict__ cand,
+                      unsigned* __restrict__ done, int* __restrict__ out, const int* __restrict__ query, int nq,
+                      float* __restrict__ qprob, const SamplerParams* __restrict__ prow = nullptr) {
     sampler_sort64_stage((int) blockIdx.y, (int) blockIdx.x, (int) (threadIdx.x >> 5), (int) (threadIdx.x & 31),
                          logits, n_vocab, history, history_len, pv, k, n_blocks, cand, done, out, query, nq, qprob, prow);
 }

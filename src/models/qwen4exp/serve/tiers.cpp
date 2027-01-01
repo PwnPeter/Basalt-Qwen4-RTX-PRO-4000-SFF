@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/staged_read.hpp"
 #include "basalt/platform/system.hpp"
 #include "engine.hpp"
 #include "../decode/decode_ssd_stager.hpp"
@@ -628,13 +629,24 @@ bool Engine::xq_round() {
         }
     }
     sticky_experts_.observe_round(drive.d.usage, host_res, !file_tier_flags_.empty());
+    {
+        const int64_t cur_hits = drive.d.cache_hits;
+        const int64_t cur_misses = drive.d.cache_refused + drive.d.cache_admitted;
+        const uint64_t dh = cur_hits > xq_hits_last_ ? (uint64_t) (cur_hits - xq_hits_last_) : 0u;
+        const uint64_t dm = cur_misses > xq_misses_last_ ? (uint64_t) (cur_misses - xq_misses_last_) : 0u;
+        xq_hits_last_ = cur_hits;
+        xq_misses_last_ = cur_misses;
+        sticky_experts_.observe_hit_rate(dh, dm, ssd_active);
+    }
     for (float& v : drive.d.usage) v *= xq_direct_ ? direct_decay : fast_decay;
     return true;
 }
 
 bool Engine::promotion_ring(size_t slot_bytes) {
+    slot_bytes = basalt::core::round_up_align(slot_bytes);
     if (xq_ring_ != nullptr && slot_bytes <= xq_ring_slot_) return true;
     const basalt::core::OnDevice on0(0);
+    if (drive.d.ssd_stager) drive.d.ssd_stager->promotions.unregister_buffers();
     if (xq_ring_ != nullptr) { cudaFreeHost(xq_ring_); xq_ring_ = nullptr; xq_ring_slot_ = 0; }
     for (cudaEvent_t& ev : xq_ring_ev_)
         if (ev == nullptr && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
@@ -642,12 +654,14 @@ bool Engine::promotion_ring(size_t slot_bytes) {
             ev = nullptr;
             return false;
         }
-    if (cudaHostAlloc((void**) &xq_ring_, (size_t) PromotionRing::kSlots * slot_bytes, cudaHostAllocPortable) != cudaSuccess) {
+    const size_t total_bytes = (size_t) PromotionRing::kSlots * slot_bytes;
+    if (cudaHostAlloc((void**) &xq_ring_, total_bytes, cudaHostAllocPortable) != cudaSuccess) {
         (void) cudaGetLastError();
         xq_ring_ = nullptr;
         return false;
     }
     xq_ring_slot_ = slot_bytes;
+    if (drive.d.ssd_stager) drive.d.ssd_stager->promotions.register_buffer(xq_ring_, total_bytes);
     return true;
 }
 
@@ -755,10 +769,12 @@ bool Engine::xq_advance(bool wait) {
                 static_assert(PromotionRing::kHalf <= Queue::kDepth);
                 const basalt::core::OnDevice on0(0);
                 const auto& lay2 = basalt::kernels::cpu::expert_layout();
-                std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
+                std::vector<uint32_t> ord;   // layer order (and expert order within each layer for contiguous LBA coalescing)
                 for (uint32_t i = 0; i < (uint32_t) xq.size(); ++i)
                     if (!xq[i].p2p) ord.push_back(i);
-                std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return xq[a].layer < xq[b].layer; });
+                std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) {
+                    return xq[a].layer != xq[b].layer ? xq[a].layer < xq[b].layer : xq[a].in < xq[b].in;
+                });
                 uint64_t copied = 0;
                 const uint8_t* read[PromotionRing::kSlots] = {};
                 PromotionRing::run(
@@ -779,8 +795,9 @@ bool Engine::xq_advance(bool wait) {
                                         first + i};
                             read[first + i] = nullptr;
                         }
-                        stager->promotions.run_ordered(slots, n, io_cfg, stager->pacer(),
-                                                       [&](int slot_idx, const uint8_t* blob) { read[slot_idx] = blob; });
+                        stager->promotions.run_ordered(
+                            slots, n, io_cfg, stager->pacer(),
+                            [&](int slot_idx, const uint8_t* blob) { read[slot_idx] = blob; }, xq_ring_slot_);
                     },
                     [&](size_t k, int slot) {
                         const XSwap& x = xq[ord[k]];

@@ -135,6 +135,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         }
         stamp(l, 19);
     } else {
+        if (hit_out == nullptr || v_.staging_ == nullptr) {
+            err = "verify: host-planned path reached without host staging storage";
+            return false;
+        }
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
             copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);

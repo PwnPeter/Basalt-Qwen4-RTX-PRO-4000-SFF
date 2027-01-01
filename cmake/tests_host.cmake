@@ -135,6 +135,10 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
   basalt_cpu_test(NAME spill_check_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_spills.py)
+  basalt_cpu_test(NAME rtx_sff_red_branch_guard_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_rtx_sff_red_branches.py)
+  basalt_cpu_test(NAME rtx_sff_red_branch_check
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_rtx_sff_red_branches.py)
 endif()
 
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)

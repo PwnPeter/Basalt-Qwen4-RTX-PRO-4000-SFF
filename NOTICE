@@ -31,20 +31,27 @@ and 168 eliminated local stack-frame kernels 400 -> 232 on CUDA 13.3 (-5
 additional entries / -816 B in `spill_baseline.txt`) with 0 LOCAL spills and
 0 PDL violations), inline `io_uring` GETEVENTS direct PLE streaming, async
 `PrefillDirectReader` fixed-file + `IORING_OP_READ_FIXED` registered-buffer
-`io_uring` SSD prefill with contiguous pinned slabs, LBA-sorted coalesced
-lookahead and out-of-order span-safe retirement (`span_done_`), aimed SSD loan
-returns, double-buffered LBA-ordered `PromotionRing` (`DecodeReadQueue::run_ordered`)
-with coalesced promotion reads and thermal-safe swap pacing
-(`HotExpertStickiness`), buffered hot-set decode, lazy-load VRAM headroom
-(+400 MiB) & `VramPressureController`, upstream MIT serving harvests (#5158
-user/tool prompt-cache checkpoints, #5021 concurrent vision encode turns /
-EYIELD, #5512 multi-slot KV park cell retention with RAM-pressure-safe reuse
-and post-admission prefix copy retry, #5266 committed-copy packed draft skip,
-#5749 integer/UTF-16 parser hardening, #5741 long-request/vision turn fairness
-and vision scratch lock cleanup, `frexp/ldexp` DraftPolicy renormalization,
-DMTP/vision warm-up trims), dual-GPU AMD + NVIDIA coexistence tuning,
-benchmarks, visual assets, and documentation in this repository — are
-Copyright (c) 2026-2027 PwnPeter.
+`io_uring` SSD prefill with contiguous pinned slabs, aggregate in-flight
+aligned byte ceiling (`BASALT_SSD_PREFILL_MAX_INFLIGHT_MIB`, default `96 MiB`),
+LBA-sorted coalesced lookahead and out-of-order span-safe retirement
+(`span_done_`), aimed SSD loan returns, double-buffered LBA-ordered
+`PromotionRing` (`DecodeReadQueue::run_ordered`) with coalesced promotion reads
+and thermal-safe swap pacing (`HotExpertStickiness`), buffered hot-set decode,
+chunked streaming `DFlash-2` and `Mmproj` weight loading (`ChunkedRangeReader`,
+post-load `release_free_heap()`), RTX SFF L2/GDN red-branch guard tests,
+lazy-load VRAM headroom (+400 MiB) & `VramPressureController`, upstream MIT
+serving/spec harvests (rename-aware `CopySuffix` `b964be0f90..450076d75e`,
+single-card NVFP4 host-plan verify storage skip `4eeb6c4e2c`, grammar
+early-exit on literal divergence `44c81f1fed`, disk prefix copy second-try
+`8fce883bc6`, incremental `PrefixKeyCursor` XXH64 load hashing `1565cac5e6`,
+pixel-weighted vision encode queue `66c65faeff`, #5158 user/tool prompt-cache
+checkpoints, #5021 concurrent vision encode turns / EYIELD, #5512 multi-slot
+KV park cell retention with RAM-pressure-safe reuse and post-admission prefix
+copy retry, #5266 committed-copy packed draft skip, #5749 integer/UTF-16 parser
+hardening, #5741 long-request/vision turn fairness and vision scratch lock
+cleanup, `frexp/ldexp` DraftPolicy renormalization, DMTP/vision warm-up trims),
+dual-GPU AMD + NVIDIA coexistence tuning, benchmarks, visual assets, and
+documentation in this repository — are Copyright (c) 2026-2027 PwnPeter.
 
 Any redistribution, fork, or derivative work MUST preserve the MIT LICENSE
 and this NOTICE file crediting PwnPeter, upstream Jesús Gulfo / Basalt

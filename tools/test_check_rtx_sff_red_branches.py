@@ -44,7 +44,11 @@ def _write_clean_tree(base: pathlib.Path) -> None:
     rf.write_text("struct RouteFlags { int tail_skip = 0; float prior = 0.0f; };\n", encoding="utf-8")
     ssd = base / "src/models/qwen4exp/prefill/ssd_direct_reader.hpp"
     ssd.parent.mkdir(parents=True, exist_ok=True)
-    ssd.write_text("inline constexpr size_t kDefaultPrefillMaxInflightBytes = 96u << 20;\n", encoding="utf-8")
+    ssd.write_text(
+        "inline constexpr size_t kDefaultPrefillMaxInflightBytes = 96u << 20;\n"
+        "static_assert(kDefaultPrefillMaxInflightBytes > 0, \"cap default on\");\n",
+        encoding="utf-8",
+    )
 
 
 class RtxSffRedBranchGuardTest(unittest.TestCase):
@@ -115,15 +119,21 @@ class RtxSffRedBranchGuardTest(unittest.TestCase):
             problems = guard.check_all(base)
             self.assertTrue(any("tail_skip" in m for m in problems), problems)
 
-    def test_catches_disabled_prefill_inflight_cap_default(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            base = pathlib.Path(tmp)
-            _write_clean_tree(base)
-            (base / "src/models/qwen4exp/prefill/ssd_direct_reader.hpp").write_text(
-                "inline constexpr size_t kDefaultPrefillMaxInflightBytes = 0;\n", encoding="utf-8"
-            )
-            problems = guard.check_all(base)
-            self.assertTrue(any("kDefaultPrefillMaxInflightBytes" in m for m in problems), problems)
+    def test_catches_zero_or_uncapped_prefill_inflight_default(self) -> None:
+        bad_defs = (
+            "inline constexpr size_t kDefaultPrefillMaxInflightBytes = 0;\nstatic_assert(kDefaultPrefillMaxInflightBytes > 0);\n",
+            "inline constexpr size_t kDefaultPrefillMaxInflightBytes = 0u << 20;\nstatic_assert(kDefaultPrefillMaxInflightBytes > 0);\n",
+            "inline constexpr size_t kDefaultPrefillMaxInflightBytes = (SIZE_MAX);\nstatic_assert(kDefaultPrefillMaxInflightBytes > 0);\n",
+            "inline constexpr size_t kDefaultPrefillMaxInflightBytes = ~size_t{0};\nstatic_assert(kDefaultPrefillMaxInflightBytes > 0);\n",
+            "inline constexpr size_t kDefaultPrefillMaxInflightBytes = 96u << 20;\n",
+        )
+        for bad in bad_defs:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = pathlib.Path(tmp)
+                _write_clean_tree(base)
+                (base / "src/models/qwen4exp/prefill/ssd_direct_reader.hpp").write_text(bad, encoding="utf-8")
+                problems = guard.check_all(base)
+                self.assertTrue(any("kDefaultPrefillMaxInflightBytes" in m for m in problems), (bad, problems))
 
 
 if __name__ == "__main__":

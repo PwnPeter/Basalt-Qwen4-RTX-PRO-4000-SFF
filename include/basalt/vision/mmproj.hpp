@@ -75,6 +75,7 @@ private:
     void* map_ = nullptr;
     platform::MappedFile mapping_;   ///< the file's view, when `map_` is one
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
+    std::shared_ptr<const std::vector<uint8_t>> held_;          ///< keeps `range.held` alive in eager `open()` mode
     std::unique_ptr<core::ChunkedRangeReader> stream_reader_;   ///< bounded-chunk backing in `open_streaming()` mode
     size_t size_ = 0;
     Hparams hp_;

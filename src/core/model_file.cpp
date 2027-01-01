@@ -108,9 +108,9 @@ bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err)
 
 ChunkedRangeReader::ChunkedRangeReader(FileRange range, size_t chunk_bytes)
     : range_(std::move(range)),
-      chunk_bytes_(std::max<size_t>(chunk_bytes > 0 ? chunk_bytes : kDefaultChunk, 4096u)) {
+      chunk_bytes_(std::clamp<size_t>(chunk_bytes > 0 ? chunk_bytes : kDefaultChunk, 4096u, kMaxChunk)) {
     constexpr size_t kAlign = 4096u;
-    if (chunk_bytes_ <= SIZE_MAX - (kAlign - 1)) chunk_bytes_ = (chunk_bytes_ + kAlign - 1) / kAlign * kAlign;
+    chunk_bytes_ = (chunk_bytes_ + kAlign - 1) / kAlign * kAlign;
 }
 
 ChunkedRangeReader::~ChunkedRangeReader() { close(); }
@@ -159,6 +159,10 @@ bool ChunkedRangeReader::ensure_open(std::string& err) {
 
 bool ChunkedRangeReader::ensure_bounce(std::string& err) {
     constexpr size_t kAlign = 4096u;
+    if (chunk_bytes_ > SIZE_MAX - 2 * kAlign) {
+        err = "chunked section read size overflows bounce buffer";
+        return false;
+    }
     const size_t need = chunk_bytes_ + 2 * kAlign;
     if (bounce_ != nullptr && bounce_cap_ >= need) return true;
     if (bounce_ != nullptr) {

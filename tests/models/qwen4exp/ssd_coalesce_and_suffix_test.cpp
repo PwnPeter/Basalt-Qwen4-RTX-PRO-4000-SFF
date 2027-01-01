@@ -9,6 +9,8 @@
 //      `SamplerParams` / compact sampler scratch contracts.
 #include "basalt/kernels/sampler_compact.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 #include "models/qwen4exp/decode/decode_ssd_stager.hpp"
 #include "models/qwen4exp/load/partial_vram_reclaim.hpp"
@@ -23,14 +25,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <type_traits>
 #include <vector>
-
-#if !defined(_WIN32)
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace {
 
@@ -39,6 +37,46 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++g_fail;
 }
+
+struct TempFixtureFile {
+    std::string path;
+    int fd = -1;
+
+    bool create(const char* prefix, const std::vector<uint8_t>& data) {
+        static std::atomic<uint64_t> seq{0};
+        const std::filesystem::path dir(basalt::platform::temp_dir());
+        const int64_t pid = basalt::platform::process_id();
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+            const std::filesystem::path cand =
+                dir / (std::string(prefix) + "_" + std::to_string(pid) + "_" + std::to_string(n) + ".bin");
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec)) continue;
+            const std::string p = cand.string();
+            std::FILE* fp = basalt::platform::open_file_utf8(p, "wb");
+            if (fp == nullptr) continue;
+            const size_t written = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
+            const int closed = std::fclose(fp);
+            if (written != data.size() || closed != 0) {
+                basalt::platform::remove_file(p);
+                return false;
+            }
+            fd = basalt::platform::open_fd_utf8(p);
+            if (fd < 0) {
+                basalt::platform::remove_file(p);
+                return false;
+            }
+            path = p;
+            return true;
+        }
+        return false;
+    }
+
+    ~TempFixtureFile() {
+        if (fd >= 0) basalt::platform::close_fd(fd);
+        if (!path.empty()) basalt::platform::remove_file(path);
+    }
+};
 
 struct TestJob {
     int fd = -1;
@@ -108,7 +146,6 @@ void test_lba_coalesce_planner() {
 }
 
 void test_real_file_coalesced_reads() {
-#if !defined(_WIN32)
     using basalt::prefill::detail::PrefillDirectReader;
     using basalt::prefill::IoBudgetConfig;
     using basalt::prefill::IoBudgetPacer;
@@ -119,19 +156,10 @@ void test_real_file_coalesced_reads() {
     for (size_t i = 0; i < kFileBytes; ++i)
         pattern[i] = (uint8_t) ((i * 131u + (i >> 8) * 17u + 37u) & 0xffu);
 
-    char tmpl[] = "/tmp/basalt_coalesce_test_XXXXXX";
-    const int fd = ::mkstemp(tmpl);
-    check(fd >= 0, "real-file coalesce: create temp file");
-    if (fd < 0) return;
-    ::unlink(tmpl);
-
-    size_t written = 0;
-    while (written < kFileBytes) {
-        const ssize_t w = ::write(fd, pattern.data() + written, kFileBytes - written);
-        if (w <= 0) break;
-        written += (size_t) w;
-    }
-    check(written == kFileBytes, "real-file coalesce: write 1 MiB deterministic fixture");
+    TempFixtureFile fix;
+    check(fix.create("basalt_coalesce_test", pattern), "real-file coalesce: create & write 1 MiB deterministic fixture");
+    if (fix.fd < 0) return;
+    const int fd = fix.fd;
 
     // Build mixed jobs: 4 contiguous unaligned experts, 1 large gap, 3 GGUF-64B-gapped experts, 1 non-file job, 2 contiguous.
     std::vector<uint8_t> mem_blob(6000, 0xA5);
@@ -152,7 +180,7 @@ void test_real_file_coalesced_reads() {
     constexpr size_t kStride = 32768;
     void* raw_slab = basalt::platform::DirectFile::alloc_aligned((size_t) kRing * kStride);
     check(raw_slab != nullptr, "real-file coalesce: allocate 4 KiB-aligned slab");
-    if (raw_slab == nullptr) { ::close(fd); return; }
+    if (raw_slab == nullptr) return;
     auto* slab = static_cast<uint8_t*>(raw_slab);
 
     PrefillDirectReader reader;
@@ -208,8 +236,7 @@ void test_real_file_coalesced_reads() {
                 std::memcpy(dst, jobs[(size_t) j].src, jobs[(size_t) j].bytes);
                 return dst;
             }
-            const ssize_t r = ::pread(fd, dst, jobs[(size_t) j].bytes, (off_t) jobs[(size_t) j].off);
-            return r == (ssize_t) jobs[(size_t) j].bytes ? dst : nullptr;
+            return basalt::platform::pread_all(fd, dst, jobs[(size_t) j].bytes, jobs[(size_t) j].off) ? dst : nullptr;
         },
         SIZE_MAX, pol,
         [&](int job0, int count) {
@@ -275,8 +302,9 @@ void test_real_file_coalesced_reads() {
                 ring.publish(j);
             },
             [&](int j, uint8_t* dst) -> const uint8_t* {
-                const ssize_t r = ::pread(fd, dst, ooo_jobs[(size_t) j].bytes, (off_t) ooo_jobs[(size_t) j].off);
-                return r == (ssize_t) ooo_jobs[(size_t) j].bytes ? dst : nullptr;
+                return basalt::platform::pread_all(fd, dst, ooo_jobs[(size_t) j].bytes, ooo_jobs[(size_t) j].off)
+                           ? dst
+                           : nullptr;
             },
             SIZE_MAX, pol,
             [&](int job0, int count) {
@@ -319,8 +347,6 @@ void test_real_file_coalesced_reads() {
     dq.clear();
 
     basalt::platform::DirectFile::free_aligned(raw_slab);
-    ::close(fd);
-#endif
 }
 
 void test_thermal_swap_pacing() {
@@ -496,8 +522,10 @@ void test_aggregate_inflight_byte_cap() {
               resolve_prefill_max_inflight_bytes("") == (96u << 20) &&
               resolve_prefill_max_inflight_bytes("   ") == (96u << 20) &&
               resolve_prefill_max_inflight_bytes("-16") == (96u << 20) &&
-              resolve_prefill_max_inflight_bytes("96mib") == (96u << 20),
-          "inflight cap: unset/empty/invalid env values fall back safely to 96 MiB default");
+              resolve_prefill_max_inflight_bytes("96mib") == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("99999999999999999999999999abc") == (96u << 20) &&
+              resolve_prefill_max_inflight_bytes("18446744073709551616x") == (96u << 20),
+          "inflight cap: unset/empty/invalid/malformed-overflow env values fall back safely to 96 MiB default");
     check(resolve_prefill_max_inflight_bytes("0") == SIZE_MAX &&
               resolve_prefill_max_inflight_bytes("unlimited") == SIZE_MAX &&
               resolve_prefill_max_inflight_bytes(" UNLIMITED ") == SIZE_MAX &&
@@ -509,7 +537,8 @@ void test_aggregate_inflight_byte_cap() {
               resolve_prefill_max_inflight_bytes("80") == (size_t{80} << 20) &&
               resolve_prefill_max_inflight_bytes("96") == (size_t{96} << 20) &&
               resolve_prefill_max_inflight_bytes(" 128 ") == (size_t{128} << 20) &&
-              resolve_prefill_max_inflight_bytes("999999") == (size_t{4096} << 20),
+              resolve_prefill_max_inflight_bytes("999999") == (size_t{4096} << 20) &&
+              resolve_prefill_max_inflight_bytes("99999999999999999999999999") == (size_t{4096} << 20),
           "inflight cap: sweep values 32/64/80/96/128 MiB and upper clamp parse deterministically");
 
     // 2. PrefillInflightBudget reserve/oversized/release/abort unit checks.
@@ -537,8 +566,7 @@ void test_aggregate_inflight_byte_cap() {
         check(!res.load() && b.used() == 0, "inflight budget: wait_reserve exits cleanly on abort with 0 leaked bytes");
     }
 
-#if !defined(_WIN32)
-    // 3. Real-file PrefillDirectReader aggregate byte ceiling, oversized progress, shared multi-lane cap & abort leak check.
+    // 3. Portable real-file PrefillDirectReader aggregate byte ceiling, oversized progress, shared multi-lane cap & failure-path leak checks.
     using basalt::prefill::IoBudgetConfig;
     using basalt::prefill::IoBudgetPacer;
     constexpr size_t kFileBytes = 1u << 20;
@@ -546,24 +574,16 @@ void test_aggregate_inflight_byte_cap() {
     for (size_t i = 0; i < kFileBytes; ++i)
         pattern[i] = (uint8_t) ((i * 73u + (i >> 7) * 29u + 11u) & 0xffu);
 
-    char tmpl[] = "/tmp/basalt_inflight_cap_XXXXXX";
-    const int fd = ::mkstemp(tmpl);
-    check(fd >= 0, "inflight cap E2E: create temp fixture");
-    if (fd < 0) return;
-    ::unlink(tmpl);
-    size_t written = 0;
-    while (written < kFileBytes) {
-        const ssize_t w = ::write(fd, pattern.data() + written, kFileBytes - written);
-        if (w <= 0) break;
-        written += (size_t) w;
-    }
-    check(written == kFileBytes, "inflight cap E2E: write 1 MiB fixture");
+    TempFixtureFile fix;
+    check(fix.create("basalt_inflight_cap", pattern), "inflight cap E2E: create & write 1 MiB fixture");
+    if (fix.fd < 0) return;
+    const int fd = fix.fd;
 
     constexpr int kRing = 16;
     constexpr size_t kStride = 98304;   // 96 KiB per slot (covers 64 KiB oversized read + alignment)
     void* raw_slab = basalt::platform::DirectFile::alloc_aligned((size_t) kRing * kStride);
     check(raw_slab != nullptr, "inflight cap E2E: allocate aligned slab");
-    if (raw_slab == nullptr) { ::close(fd); return; }
+    if (raw_slab == nullptr) return;
     auto* slab = static_cast<uint8_t*>(raw_slab);
 
     PrefillDirectReader reader;
@@ -586,8 +606,7 @@ void test_aggregate_inflight_byte_cap() {
             [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
             [&](int j, const uint8_t* data) { got[(size_t) j].assign(data, data + jobs[(size_t) j].bytes); },
             [&](int j, uint8_t* dst) -> const uint8_t* {
-                const ssize_t r = ::pread(fd, dst, jobs[(size_t) j].bytes, (off_t) jobs[(size_t) j].off);
-                return r == (ssize_t) jobs[(size_t) j].bytes ? dst : nullptr;
+                return basalt::platform::pread_all(fd, dst, jobs[(size_t) j].bytes, jobs[(size_t) j].off) ? dst : nullptr;
             },
             SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
         bool ok = (st.direct_reads == jobs.size() && st.peak_inflight_bytes <= 32768u &&
@@ -613,8 +632,9 @@ void test_aggregate_inflight_byte_cap() {
             [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
             [&](int j, const uint8_t* data) { got[(size_t) j].assign(data, data + big_jobs[(size_t) j].bytes); },
             [&](int j, uint8_t* dst) -> const uint8_t* {
-                const ssize_t r = ::pread(fd, dst, big_jobs[(size_t) j].bytes, (off_t) big_jobs[(size_t) j].off);
-                return r == (ssize_t) big_jobs[(size_t) j].bytes ? dst : nullptr;
+                return basalt::platform::pread_all(fd, dst, big_jobs[(size_t) j].bytes, big_jobs[(size_t) j].off)
+                           ? dst
+                           : nullptr;
             },
             SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
         bool ok = (st.direct_reads == 3 && st.coalesced_runs == 0 && st.peak_inflight == 1 &&
@@ -648,8 +668,9 @@ void test_aggregate_inflight_byte_cap() {
                     [&](int j, bool) -> uint8_t* { return sl + (size_t) (j % kRing) * kStride; },
                     [&](int j, const uint8_t* data) { out[(size_t) j].assign(data, data + js[(size_t) j].bytes); },
                     [&](int j, uint8_t* dst) -> const uint8_t* {
-                        const ssize_t r = ::pread(fd, dst, js[(size_t) j].bytes, (off_t) js[(size_t) j].off);
-                        return r == (ssize_t) js[(size_t) j].bytes ? dst : nullptr;
+                        return basalt::platform::pread_all(fd, dst, js[(size_t) j].bytes, js[(size_t) j].off)
+                                   ? dst
+                                   : nullptr;
                     },
                     SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/49152u, &shared);
             };
@@ -667,10 +688,78 @@ void test_aggregate_inflight_byte_cap() {
         }
     }
 
+    // 3d. Failure-path byte accounting: EOF/short completion + mid-stream abort drain reserved bytes to 0 and keep budget reusable.
+    {
+        PrefillInflightBudget shared;
+        std::atomic<bool> ab{false};
+        // Mix valid read, short-EOF read (past 1 MiB fixture -> triggers fallback), and valid read after it.
+        std::vector<TestJob> mixed = {
+            {fd, 0, 16384u, nullptr},
+            {fd, kFileBytes - 4096u, 16384u, nullptr},   // crosses EOF: short direct read -> fallback
+            {fd, 32768u, 16384u, nullptr},
+        };
+        std::atomic<int> fb_calls{0};
+        std::vector<int> published(mixed.size(), 0);
+        (void) reader.run_coalesced(
+            mixed.data(), (int) mixed.size(), 4, pacer, ab,
+            [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
+            [&](int j, const uint8_t*) { published[(size_t) j] = 1; },
+            [&](int j, uint8_t* dst) -> const uint8_t* {
+                fb_calls.fetch_add(1, std::memory_order_relaxed);
+                std::memset(dst, 0x5A, mixed[(size_t) j].bytes);
+                return dst;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
+        const bool eof_ok = (shared.used() == 0 && fb_calls.load() >= 1 &&
+                             published[0] == 1 && published[1] == 1 && published[2] == 1);
+
+        // Mid-stream abort while blocked on saturated external budget releases 0 leaked bytes, and budget remains reusable.
+        check(shared.try_reserve(32768u, 32768u, false), "inflight cap failure-path: saturate shared budget");
+        std::atomic<bool> ab2{false};
+        std::vector<TestJob> abort_jobs = {
+            {fd, 0, 16384u, nullptr},
+            {fd, 16384u, 16384u, nullptr},
+            {fd, 32768u, 16384u, nullptr},
+        };
+        std::thread aborter([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            ab2.store(true, std::memory_order_release);
+            shared.notify_all();
+        });
+        (void) reader.run_coalesced(
+            abort_jobs.data(), (int) abort_jobs.size(), 4, pacer, ab2,
+            [&](int j, bool) -> uint8_t* { return slab + (size_t) (j % kRing) * kStride; },
+            [&](int, const uint8_t*) {},
+            [&](int j, uint8_t* dst) -> const uint8_t* {
+                return basalt::platform::pread_all(fd, dst, abort_jobs[(size_t) j].bytes, abort_jobs[(size_t) j].off)
+                           ? dst
+                           : nullptr;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
+        aborter.join();
+        shared.release(32768u);
+        // Verify budget is back to 0 and immediately reusable for a clean subsequent run.
+        const bool after_abort_zero = (shared.used() == 0);
+        std::atomic<bool> ab3{false};
+        std::vector<uint8_t> reuse_got;
+        TestJob one_job{fd, 65536u, 16384u, nullptr};
+        const auto reuse_st = reader.run_coalesced(
+            &one_job, 1, 2, pacer, ab3,
+            [&](int, bool) -> uint8_t* { return slab; },
+            [&](int, const uint8_t* data) { reuse_got.assign(data, data + one_job.bytes); },
+            [&](int, uint8_t* dst) -> const uint8_t* {
+                return basalt::platform::pread_all(fd, dst, one_job.bytes, one_job.off) ? dst : nullptr;
+            },
+            SIZE_MAX, pol, [](int, int) {}, /*max_inflight_bytes=*/32768u, &shared);
+        const bool reuse_ok = (after_abort_zero && shared.used() == 0 && reuse_st.direct_reads == 1 &&
+                               reuse_got.size() == one_job.bytes &&
+                               std::memcmp(reuse_got.data(), pattern.data() + one_job.off, one_job.bytes) == 0);
+        check(eof_ok && reuse_ok,
+              "inflight cap E2E: short-EOF fallback and mid-stream abort drain reserved bytes to 0 and leave budget reusable");
+    }
+
     reader.clear();
     basalt::platform::DirectFile::free_aligned(raw_slab);
-    ::close(fd);
-#endif
 }
 
 }  // namespace

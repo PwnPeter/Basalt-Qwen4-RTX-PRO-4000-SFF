@@ -8,6 +8,7 @@
 #include "io_budget_pacer.hpp"
 
 #include "basalt/core/staged_read.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -33,6 +34,9 @@ namespace basalt::prefill::detail {
 /// uncapped blk-mq queue saturation) while allowing runtime qualification sweeps via BASALT_SSD_PREFILL_MAX_INFLIGHT_MIB.
 inline constexpr size_t kDefaultPrefillMaxInflightBytes = 96u << 20;
 inline constexpr size_t kMaxPrefillInflightCapMiB = 4096u;
+static_assert(kDefaultPrefillMaxInflightBytes > 0 &&
+                  kDefaultPrefillMaxInflightBytes <= (size_t{kMaxPrefillInflightCapMiB} << 20),
+              "default SSD prefill inflight byte ceiling must stay enabled and bounded");
 
 /// Parses `BASALT_SSD_PREFILL_MAX_INFLIGHT_MIB` deterministically:
 /// - null / empty / invalid -> `kDefaultPrefillMaxInflightBytes` (96 MiB, default ON)
@@ -54,11 +58,11 @@ inline size_t resolve_prefill_max_inflight_bytes(const char* raw) {
     for (char ch : tok) {
         if (ch < '0' || ch > '9') return kDefaultPrefillMaxInflightBytes;
         const uint64_t digit = static_cast<uint64_t>(ch - '0');
-        if (val > (UINT64_MAX - digit) / 10u) {
+        if (val >= kMaxPrefillInflightCapMiB || val > (UINT64_MAX - digit) / 10u) {
             val = kMaxPrefillInflightCapMiB;
-            break;
+        } else {
+            val = val * 10u + digit;
         }
-        val = val * 10u + digit;
     }
     if (val == 0) return SIZE_MAX;
     const size_t clamped = static_cast<size_t>(std::min<uint64_t>(val, kMaxPrefillInflightCapMiB));

@@ -416,7 +416,7 @@ int cache_size(Context& context) {
                             rows = r;
                             o.window_rows = rows;
                             context.window_arena_planned =
-                                o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
+                                o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows, la.solo) : 0;
                             o.window_graph_bytes = (int64_t) batch_graph_budget(
                                 rows, (int64_t) free_b - res_r - target_bytes, batch_windows);
                             lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);

@@ -65,6 +65,7 @@ bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std:
 class ChunkedRangeReader {
 public:
     static constexpr size_t kDefaultChunk = 8u << 20;
+    static constexpr size_t kMaxChunk = 64u << 20;
 
     explicit ChunkedRangeReader(FileRange range, size_t chunk_bytes = kDefaultChunk);
     ~ChunkedRangeReader();

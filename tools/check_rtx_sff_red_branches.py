@@ -15,6 +15,7 @@ Fails closed if any proven RTX PRO 4000 SFF regression is re-introduced:
 from __future__ import annotations
 
 import argparse
+import ast
 import pathlib
 import re
 import sys
@@ -105,6 +106,49 @@ def check_route_tail_skip_default(root: pathlib.Path) -> list[str]:
     return []
 
 
+def _eval_cpp_uint_expr(expr: str) -> int | None:
+    """Safely evaluate a plain C++ unsigned integer constant expression (fail-closed)."""
+    # Strip standard C++ unsigned/long suffixes on numeric literals (e.g. 96u, 96ULL, 0x10ull).
+    cleaned = re.sub(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", expr.strip())
+    # Allow explicit size_t{N} / uint64_t{N} / static_cast<size_t>(N) wrappers around literals.
+    cleaned = re.sub(r"\b(?:std::)?(?:size_t|uint64_t)\s*\{\s*([^}]+)\s*\}", r"(\1)", cleaned)
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+
+    def _visit(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return _visit(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+            return int(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return +_visit(node.operand)
+        if isinstance(node, ast.BinOp):
+            lhs = _visit(node.left)
+            rhs = _visit(node.right)
+            if isinstance(node.op, ast.LShift):
+                if rhs < 0 or rhs > 60:
+                    raise ValueError("shift out of range")
+                return lhs << rhs
+            if isinstance(node.op, ast.RShift):
+                if rhs < 0 or rhs > 60:
+                    raise ValueError("shift out of range")
+                return lhs >> rhs
+            if isinstance(node.op, ast.Mult):
+                return lhs * rhs
+            if isinstance(node.op, ast.Add):
+                return lhs + rhs
+            if isinstance(node.op, ast.Sub):
+                return lhs - rhs
+        raise ValueError("unsupported C++ constant expression")
+
+    try:
+        return _visit(tree)
+    except ValueError:
+        return None
+
+
 def check_prefill_inflight_default_on(root: pathlib.Path) -> list[str]:
     rel = "src/models/qwen4exp/prefill/ssd_direct_reader.hpp"
     path = root / rel
@@ -115,9 +159,18 @@ def check_prefill_inflight_default_on(root: pathlib.Path) -> list[str]:
     if not match:
         return [f"{rel}: kDefaultPrefillMaxInflightBytes definition not found"]
     expr = match.group(1).strip()
-    if re.fullmatch(r"0+[uUlL]*|SIZE_MAX|std::numeric_limits<[^>]+>::max\(\)", expr):
-        return [f"{rel}: kDefaultPrefillMaxInflightBytes must stay enabled (> 0, finite) by default, got '{expr}'"]
-    return []
+    val = _eval_cpp_uint_expr(expr)
+    min_bytes = 1 << 20
+    max_bytes = 4096 << 20
+    problems: list[str] = []
+    if val is None or val < min_bytes or val > max_bytes:
+        problems.append(
+            f"{rel}: kDefaultPrefillMaxInflightBytes must evaluate to a finite default in [1 MiB, 4096 MiB], "
+            f"got '{expr}'"
+        )
+    if not re.search(r"static_assert\s*\([^;]*kDefaultPrefillMaxInflightBytes\s*>\s*0", code, re.DOTALL):
+        problems.append(f"{rel}: missing compiled static_assert enforcing kDefaultPrefillMaxInflightBytes > 0")
+    return problems
 
 
 def check_all(root: pathlib.Path) -> list[str]:

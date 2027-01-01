@@ -1,6 +1,8 @@
 // Weight staging for CudaEncoder::Impl inside basalt::vision.
 #pragma once
 
+#include <vector>
+
 inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& e, bool stream_layers) {
     streamable = false;
     layerwise = false;

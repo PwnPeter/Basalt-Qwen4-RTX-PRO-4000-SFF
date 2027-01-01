@@ -102,6 +102,7 @@ void Mmproj::release() {
     mapping_.reset();
     mapped_ = false;
     map_ = nullptr;
+    held_.reset();
     if (stream_reader_) {
         stream_reader_->close();
         stream_reader_.reset();
@@ -284,8 +285,9 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         return fail("cannot read " + path);
     size_ = (size_t) file_bytes;
     if (range.held) {
+        held_ = range.held;
         bool need_more = false;
-        if (!parse_header(range.held->data(), size_, size_, path, projector, true, err, need_more)) {
+        if (!parse_header(held_->data(), size_, size_, path, projector, true, err, need_more)) {
             release();
             return false;
         }

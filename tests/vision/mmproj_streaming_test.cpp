@@ -1,13 +1,16 @@
 // tests/vision/mmproj_streaming_test.cpp - host CPU unit tests for bounded-chunk unbuffered section streaming
 // (`ChunkedRangeReader`) and streaming vision projector loading (`Mmproj::open_streaming` + `read_tensor`).
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/vision/mmproj.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -233,18 +236,90 @@ void test_mmproj_streaming_parity(const std::filesystem::path& dir) {
                   !stream.read_tensor(saved, got_s0.data(), err2),
               "Mmproj (" + tag + "): release() tears down streaming reader cleanly");
     }
+
+    // Eager FileRange::held lifetime regression: destroying the originating FileRange and caller shared_ptr
+    // must NOT leave Mmproj::TensorRef::data dangling before release().
+    {
+        std::vector<float> ref_f32;
+        std::vector<uint16_t> ref_bf16;
+        auto held_bytes = std::make_shared<std::vector<uint8_t>>(build_synthetic_mmproj(0, ref_f32, ref_bf16));
+        basalt::vision::Mmproj eager_held;
+        std::string err;
+        {
+            basalt::core::FileRange r("<in-memory-mmproj>", 0, held_bytes->size());
+            r.held = held_bytes;
+            check(eager_held.open(r, err), "Mmproj (held lifetime): eager open() succeeds");
+        }
+        held_bytes.reset();   // drop caller ownership; Mmproj must still keep backing alive
+        const auto* t0 = eager_held.need("v.patch_embd.weight", 0, (int64_t) ref_f32.size(), err);
+        const auto* t1 = eager_held.need("v.blk.0.attn_out.weight", 30, (int64_t) ref_bf16.size(), err);
+        std::vector<float> got_f32(ref_f32.size());
+        std::vector<uint16_t> got_bf16(ref_bf16.size());
+        check(t0 && t1 && t0->data != nullptr && t1->data != nullptr &&
+                  eager_held.read_tensor(*t0, got_f32.data(), err) &&
+                  eager_held.read_tensor(*t1, got_bf16.data(), err) &&
+                  got_f32 == ref_f32 && got_bf16 == ref_bf16,
+              "Mmproj (held lifetime): tensors stay valid after originating FileRange destruction");
+        eager_held.release();
+    }
+
+    // ChunkedRangeReader extreme chunk_bytes boundary safety (SIZE_MAX / SIZE_MAX - 4096 / 0 / 1 must clamp cleanly).
+    {
+        auto buf = std::make_shared<std::vector<uint8_t>>(12288u);
+        for (size_t i = 0; i < buf->size(); ++i) (*buf)[i] = (uint8_t) ((i * 31u + 7u) & 0xffu);
+        const std::string p = (dir / "boundary_chunk.bin").string();
+        {
+            std::ofstream os(p, std::ios::binary | std::ios::trunc);
+            os.write(reinterpret_cast<const char*>(buf->data()), (std::streamsize) buf->size());
+        }
+        for (size_t req : {size_t(0), size_t(1), std::numeric_limits<size_t>::max() - 4096u,
+                           std::numeric_limits<size_t>::max()}) {
+            basalt::core::ChunkedRangeReader r(basalt::core::FileRange(p), req);
+            std::vector<uint8_t> out(buf->size(), 0);
+            std::string err;
+            const bool ok = r.chunk_bytes() >= 4096u &&
+                            r.chunk_bytes() <= basalt::core::ChunkedRangeReader::kMaxChunk &&
+                            r.read_into(0, out.data(), out.size(), err) && out == *buf;
+            check(ok, "ChunkedRangeReader: extreme chunk_bytes clamps safely without bounce overflow");
+        }
+    }
 }
+
+struct UniqueTempDir {
+    std::filesystem::path path;
+    bool created = false;
+    UniqueTempDir() {
+        static std::atomic<uint64_t> seq{0};
+        const auto base = std::filesystem::temp_directory_path();
+        const int64_t pid = basalt::platform::process_id();
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
+            auto cand = base / ("basalt_mmproj_stream_test_" + std::to_string(pid) + "_" + std::to_string(n));
+            std::error_code ec;
+            if (std::filesystem::create_directory(cand, ec) && !ec) {
+                path = std::move(cand);
+                created = true;
+                return;
+            }
+        }
+    }
+    ~UniqueTempDir() {
+        if (created && !path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
 
 }  // namespace
 
 int main() {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "basalt_mmproj_stream_test";
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
-    test_chunked_range_reader(dir);
-    test_mmproj_streaming_parity(dir);
-    std::filesystem::remove_all(dir, ec);
+    UniqueTempDir tmp;
+    check(tmp.created, "test harness: create unique scratch directory");
+    if (tmp.created) {
+        test_chunked_range_reader(tmp.path);
+        test_mmproj_streaming_parity(tmp.path);
+    }
     std::printf("%s\n", g_fail ? "FAILED" : "ALL PASSED");
     return g_fail ? 1 : 0;
 }
